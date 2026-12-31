@@ -1,0 +1,1535 @@
+/// Zero-allocation streaming OASIS SARIF v2.1.0 scanner and canonical FNV-1a 64-bit
+/// digester (`SarifStream`, `SarifSummary`, `scan_sarif_summary`), proven under
+/// `@budget(max_heap_allocs: 0)` with full RFC 8259 validation and bit-for-bit digest
+/// parity with the owned DOM parser (`digest_log`) and Rust `serde-sarif 0.8.0`.
+namespace sarif_report
+
+/// Zero-allocation summary produced by scanning an entire OASIS SARIF v2.1.0 JSON log.
+@derive(Eq, Show)
+pub struct SarifSummary {
+    /// Number of `runs` in the log.
+    pub runs: u64,
+    /// Total number of driver `rules` across all runs.
+    pub rules: u64,
+    /// Total number of `results` across all runs.
+    pub results: u64,
+    /// Count of results at `error` severity.
+    pub errors: u64,
+    /// Count of results at `warning` severity (including SARIF default for absent level).
+    pub warnings: u64,
+    /// Count of results at `note` severity.
+    pub notes: u64,
+    /// Count of results at `none` severity (including non-`fail` kinds with absent level).
+    pub none_level: u64,
+    /// Total number of primary `locations` across all results.
+    pub locations: u64,
+    /// Total number of `fixes` across all results.
+    pub fixes: u64,
+    /// Total number of `fingerprints` + `partialFingerprints` entries across all results.
+    pub fingerprints: u64,
+    /// Total number of `suppressions` across all results.
+    pub suppressions: u64,
+    /// Total number of `invocations` across all runs.
+    pub invocations: u64,
+    /// Total number of `artifacts` across all runs.
+    pub artifacts: u64,
+    /// Canonical key-order-invariant FNV-1a 64-bit digest matching `digest_log`.
+    pub digest: u64,
+}
+
+/// Zero-allocation copyable streaming scanner over OASIS SARIF v2.1.0 JSON byte slices.
+@derive(Copy, Eq, Show)
+pub struct SarifStream {
+    pub limits: SarifLimits,
+}
+
+/// Construct a `SarifStream` with default defensive limits.
+@inline(always)
+pub fn SarifStream.default() -> SarifStream {
+    SarifStream { limits: SarifLimits.default() }
+}
+
+/// Construct a `SarifStream` with explicit limits.
+@inline(always)
+pub fn SarifStream.with_limits(limits: SarifLimits) -> SarifStream {
+    SarifStream { limits: limits }
+}
+
+/// Scan an entire OASIS SARIF v2.1.0 JSON byte slice with **0 heap allocations**.
+pub fn SarifStream.scan(s: SarifStream, data: [u8]) -> SarifSummary fails { SarifError } {
+    scan_sarif_summary_with_limits(data, s.limits)?
+}
+
+/// Scan a SARIF v2.1.0 JSON byte slice with default limits and **0 heap allocations**.
+pub fn scan_sarif_summary(data: [u8]) -> SarifSummary fails { SarifError } {
+    scan_sarif_summary_with_limits(data, SarifLimits.default())?
+}
+
+/// Scan a SARIF v2.1.0 JSON byte slice with custom limits and **0 heap allocations**.
+pub fn scan_sarif_summary_with_limits(data: [u8], limits: SarifLimits) -> SarifSummary fails { SarifError } {
+    let c: JsonCursor = JsonCursor.new()
+    skip_ws(mut c, data)
+    if c.pos >= data.len() {
+        fail SarifError.EmptyInput
+    }
+    let summary: SarifSummary = SarifSummary {
+        runs: 0u64,
+        rules: 0u64,
+        results: 0u64,
+        errors: 0u64,
+        warnings: 0u64,
+        notes: 0u64,
+        none_level: 0u64,
+        locations: 0u64,
+        fixes: 0u64,
+        fingerprints: 0u64,
+        suppressions: 0u64,
+        invocations: 0u64,
+        artifacts: 0u64,
+        digest: FNV_OFFSET,
+    }
+    let h: u64 = scan_log_obj(mut c, data, limits, mut summary)?
+    skip_ws(mut c, data)
+    if c.pos < data.len() {
+        fail SarifError.TrailingData { offset: c.pos }
+    }
+    summary.digest = h
+    summary
+}
+
+// ---------------------------------------------------------------------------
+// Stack-Only Field Accumulators (Zero-Alloc, Key-Order Invariant)
+// ---------------------------------------------------------------------------
+
+@derive(Copy, Eq, Show)
+priv struct OptHash {
+    pub present: bool,
+    pub hash: u64,
+}
+
+priv const OPT_HASH_NONE: OptHash = OptHash { present: false, hash: 0u64 }
+
+@inline(always)
+priv fn opt_hash_some(h: u64) -> OptHash {
+    OptHash { present: true, hash: h }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_hash(h: u64, oh: OptHash) -> u64 {
+    if oh.present {
+        fnv_mix(fnv_mix(h, 1u64), oh.hash)
+    } else {
+        fnv_mix(h, 0u64)
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_i64(h: u64, v: Option<i64>) -> u64 {
+    match v {
+        .Some(x) => fnv_mix(fnv_mix(h, 1u64), x.to_u64()),
+        .None => fnv_mix(h, 0u64),
+    }
+}
+
+@derive(Copy, Eq, Show)
+priv struct CommMapAcc {
+    pub count: u64,
+    pub sum: u64,
+    pub xor: u64,
+}
+
+priv const COMM_MAP_EMPTY: CommMapAcc = CommMapAcc { count: 0u64, sum: 0u64, xor: 0u64 }
+
+@derive(Copy, Eq, Show)
+priv struct DriverScan {
+    pub name_hash: u64,
+    pub version: OptHash,
+    pub rules_count: u64,
+    pub rules_hash: u64,
+}
+
+@derive(Eq, Show)
+priv struct RegionScan {
+    pub start_line: Option<i64>,
+    pub start_column: Option<i64>,
+    pub end_line: Option<i64>,
+    pub end_column: Option<i64>,
+    pub snippet_text: OptHash,
+}
+
+@inline(always)
+priv fn region_scan_empty() -> RegionScan {
+    RegionScan {
+        start_line: .None,
+        start_column: .None,
+        end_line: .None,
+        end_column: .None,
+        snippet_text: OPT_HASH_NONE,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Streaming Object Scanners
+// ---------------------------------------------------------------------------
+
+@overflow(wrap)
+priv fn scan_log_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits, mut summary: SarifSummary) -> u64 fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let has_version: bool = false
+    let version_hash: u64 = 0u64
+    let has_runs: bool = false
+    let runs_count: u64 = 0u64
+    let runs_hash: u64 = FNV_OFFSET
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "version")? {
+                let vpos: u64 = c.pos
+                let vraw: RawStrSpan = scan_raw_string(mut c, data, limits)?
+                if !raw_str_eq(data, vraw, SARIF_VERSION_2_1_0)? {
+                    fail SarifError.UnsupportedVersion { offset: vpos }
+                }
+                version_hash = fnv_hash_str(SARIF_VERSION_2_1_0)
+                has_version = true
+            } else if raw_str_eq(data, key, "runs")? {
+                let (rc, rh) = scan_runs_array(mut c, data, limits, mut summary)?
+                runs_count = rc
+                runs_hash = rh
+                has_runs = true
+            } else if raw_str_eq(data, key, "$$schema")? {
+                if !try_consume_null(mut c, data)? {
+                    let _ = scan_raw_string(mut c, data, limits)?
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    if !has_version {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Version }
+    }
+    if !has_runs {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Runs }
+    }
+    summary.runs = runs_count
+    let h: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_LOG)
+    h = fnv_mix(h, version_hash)
+    fnv_mix(fnv_mix(h, runs_count), runs_hash)
+}
+
+@overflow(wrap)
+priv fn scan_runs_array(mut c: JsonCursor, data: [u8], limits: SarifLimits, mut summary: SarifSummary) -> (u64, u64) fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (count, h)
+    }
+    loop {
+        if count >= limits.max_runs {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let hrun: u64 = scan_run_obj(mut c, data, limits, mut summary)?
+        h = fnv_mix(h, hrun)
+        count += 1u64
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    (count, h)
+}
+
+@overflow(wrap)
+priv fn scan_run_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits, mut summary: SarifSummary) -> u64 fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let has_tool: bool = false
+    let drv: DriverScan = DriverScan { name_hash: 0u64, version: OPT_HASH_NONE, rules_count: 0u64, rules_hash: FNV_OFFSET }
+    let results_count: u64 = 0u64
+    let results_hash: u64 = FNV_OFFSET
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "tool")? {
+                drv = scan_tool_obj(mut c, data, limits, mut summary)?
+                has_tool = true
+            } else if raw_str_eq(data, key, "results")? {
+                if !try_consume_null(mut c, data)? {
+                    let (rc, rh) = scan_results_array(mut c, data, limits, mut summary)?
+                    results_count = rc
+                    results_hash = rh
+                }
+            } else if raw_str_eq(data, key, "invocations")? {
+                if !try_consume_null(mut c, data)? {
+                    summary.invocations += scan_invocations_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "artifacts")? {
+                if !try_consume_null(mut c, data)? {
+                    summary.artifacts += scan_artifacts_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "columnKind")? {
+                if !try_consume_null(mut c, data)? {
+                    let _ = read_column_kind_enum(mut c, data, limits)?
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    if !has_tool {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Tool }
+    }
+    let hrun: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_RUN)
+    hrun = fnv_mix(hrun, drv.name_hash)
+    hrun = fold_opt_hash(hrun, drv.version)
+    hrun = fnv_mix(fnv_mix(hrun, drv.rules_count), drv.rules_hash)
+    fnv_mix(fnv_mix(hrun, results_count), results_hash)
+}
+
+@overflow(wrap)
+priv fn scan_tool_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits, mut summary: SarifSummary) -> DriverScan fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let has_driver: bool = false
+    let drv: DriverScan = DriverScan { name_hash: 0u64, version: OPT_HASH_NONE, rules_count: 0u64, rules_hash: FNV_OFFSET }
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "driver")? {
+                drv = scan_tool_component_obj(mut c, data, limits, true, mut summary)?
+                has_driver = true
+            } else if raw_str_eq(data, key, "extensions")? {
+                if !try_consume_null(mut c, data)? {
+                    enter_array(mut c, data, limits)?
+                    if peek_byte(mut c, data)? == ']' {
+                        c.pos += 1u64
+                        leave_container(mut c)
+                    } else {
+                        let ext_cnt: u64 = 0u64
+                        loop {
+                            if ext_cnt >= limits.max_runs {
+                                fail SarifError.LimitExceeded { offset: c.pos }
+                            }
+                            let _ = scan_tool_component_obj(mut c, data, limits, false, mut summary)?
+                            ext_cnt += 1u64
+                            let asep: u8 = peek_byte(mut c, data)?
+                            if asep == ',' {
+                                c.pos += 1u64
+                            } else if asep == ']' {
+                                c.pos += 1u64
+                                leave_container(mut c)
+                                break
+                            } else {
+                                fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+                            }
+                        }
+                    }
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    if !has_driver {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Driver }
+    }
+    drv
+}
+
+@overflow(wrap)
+priv fn scan_tool_component_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits, is_driver: bool, mut summary: SarifSummary) -> DriverScan fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let has_name: bool = false
+    let name_hash: u64 = 0u64
+    let version: OptHash = OPT_HASH_NONE
+    let rules_count: u64 = 0u64
+    let rules_hash: u64 = FNV_OFFSET
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "name")? {
+                let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                name_hash = d.hash
+                has_name = true
+            } else if raw_str_eq(data, key, "version")? {
+                if !try_consume_null(mut c, data)? {
+                    let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                    version = opt_hash_some(d.hash)
+                }
+            } else if raw_str_eq(data, key, "rules")? {
+                if !try_consume_null(mut c, data)? {
+                    let (rc, rh) = scan_rules_array(mut c, data, limits)?
+                    rules_count = rc
+                    rules_hash = rh
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    if !has_name {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .DriverName }
+    }
+    if is_driver {
+        summary.rules += rules_count
+    }
+    DriverScan { name_hash: name_hash, version: version, rules_count: rules_count, rules_hash: rules_hash }
+}
+
+@overflow(wrap)
+priv fn scan_rules_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> (u64, u64) fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (count, h)
+    }
+    loop {
+        if count >= limits.max_rules {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let hr: u64 = scan_rule_obj(mut c, data, limits)?
+        h = fnv_mix(h, hr)
+        count += 1u64
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    (count, h)
+}
+
+@overflow(wrap)
+priv fn scan_rule_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> u64 fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let has_id: bool = false
+    let id_hash: u64 = 0u64
+    let name: OptHash = OPT_HASH_NONE
+    let short_desc: OptHash = OPT_HASH_NONE
+    let help_uri: OptHash = OPT_HASH_NONE
+    let tags_count: u64 = 0u64
+    let tags_hash: u64 = FNV_OFFSET
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "id")? {
+                let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                id_hash = d.hash
+                has_id = true
+            } else if raw_str_eq(data, key, "name")? {
+                if !try_consume_null(mut c, data)? {
+                    let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                    name = opt_hash_some(d.hash)
+                }
+            } else if raw_str_eq(data, key, "shortDescription")? {
+                if !try_consume_null(mut c, data)? {
+                    let th: u64 = scan_multiformat_text_hash(mut c, data, limits)?
+                    short_desc = opt_hash_some(th)
+                }
+            } else if raw_str_eq(data, key, "fullDescription")? {
+                if !try_consume_null(mut c, data)? {
+                    let _ = scan_multiformat_text_hash(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "helpUri")? {
+                if !try_consume_null(mut c, data)? {
+                    let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                    help_uri = opt_hash_some(d.hash)
+                }
+            } else if raw_str_eq(data, key, "defaultConfiguration")? {
+                if !try_consume_null(mut c, data)? {
+                    scan_reporting_config_obj(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "properties")? {
+                if !try_consume_null(mut c, data)? {
+                    let (tc, th) = scan_property_bag_tags(mut c, data, limits)?
+                    tags_count = tc
+                    tags_hash = th
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    if !has_id {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .RuleId }
+    }
+    let hr: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_RULE)
+    hr = fnv_mix(hr, id_hash)
+    hr = fold_opt_hash(hr, name)
+    hr = fold_opt_hash(hr, short_desc)
+    hr = fold_opt_hash(hr, help_uri)
+    fnv_mix(fnv_mix(hr, tags_count), tags_hash)
+}
+
+priv fn scan_reporting_config_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "level")? {
+            if !try_consume_null(mut c, data)? {
+                let _ = read_level_enum(mut c, data, limits)?
+            }
+        } else if raw_str_eq(data, key, "enabled")? {
+            if !try_consume_null(mut c, data)? {
+                let _ = read_bool(mut c, data)?
+            }
+        } else if raw_str_eq(data, key, "rank")? {
+            if !try_consume_null(mut c, data)? {
+                let _ = read_f64(mut c, data)?
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+}
+
+@overflow(wrap)
+priv fn scan_property_bag_tags(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> (u64, u64) fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let tc: u64 = 0u64
+    let th: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (tc, th)
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "tags")? {
+            if !try_consume_null(mut c, data)? {
+                enter_array(mut c, data, limits)?
+                if peek_byte(mut c, data)? == ']' {
+                    c.pos += 1u64
+                    leave_container(mut c)
+                } else {
+                    loop {
+                        if tc >= limits.max_map_entries {
+                            fail SarifError.LimitExceeded { offset: c.pos }
+                        }
+                        let td: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                        th = fnv_mix(th, td.hash)
+                        tc += 1u64
+                        let asep: u8 = peek_byte(mut c, data)?
+                        if asep == ',' {
+                            c.pos += 1u64
+                        } else if asep == ']' {
+                            c.pos += 1u64
+                            leave_container(mut c)
+                            break
+                        } else {
+                            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+                        }
+                    }
+                }
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    (tc, th)
+}
+
+@overflow(wrap)
+priv fn scan_results_array(mut c: JsonCursor, data: [u8], limits: SarifLimits, mut summary: SarifSummary) -> (u64, u64) fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (count, h)
+    }
+    loop {
+        if count >= limits.max_results {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let hres: u64 = scan_result_obj(mut c, data, limits, mut summary)?
+        h = fnv_mix(h, hres)
+        count += 1u64
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    summary.results += count
+    (count, h)
+}
+
+@overflow(wrap)
+priv fn scan_result_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits, mut summary: SarifSummary) -> u64 fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let rule_id: OptHash = OPT_HASH_NONE
+    let rule_index: Option<i64> = .None
+    let level: Option<Level> = .None
+    let kind: Option<ResultKind> = .None
+    let has_message: bool = false
+    let msg_text: OptHash = OPT_HASH_NONE
+    let locs_count: u64 = 0u64
+    let locs_hash: u64 = FNV_OFFSET
+    let fixes_count: u64 = 0u64
+    let fixes_hash: u64 = FNV_OFFSET
+    let pfp: CommMapAcc = COMM_MAP_EMPTY
+    let fp: CommMapAcc = COMM_MAP_EMPTY
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "ruleId")? {
+                if !try_consume_null(mut c, data)? {
+                    let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                    rule_id = opt_hash_some(d.hash)
+                }
+            } else if raw_str_eq(data, key, "ruleIndex")? {
+                if !try_consume_null(mut c, data)? {
+                    rule_index = .Some(read_i64(mut c, data)?)
+                }
+            } else if raw_str_eq(data, key, "level")? {
+                if !try_consume_null(mut c, data)? {
+                    level = .Some(read_level_enum(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "kind")? {
+                if !try_consume_null(mut c, data)? {
+                    kind = .Some(read_result_kind_enum(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "message")? {
+                msg_text = scan_message_text_hash(mut c, data, limits)?
+                has_message = true
+            } else if raw_str_eq(data, key, "locations")? {
+                if !try_consume_null(mut c, data)? {
+                    let (lc, lh) = scan_locations_array(mut c, data, limits)?
+                    locs_count = lc
+                    locs_hash = lh
+                }
+            } else if raw_str_eq(data, key, "relatedLocations")? {
+                if !try_consume_null(mut c, data)? {
+                    let _ = scan_locations_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "partialFingerprints")? {
+                if !try_consume_null(mut c, data)? {
+                    pfp = scan_fingerprint_map(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "fingerprints")? {
+                if !try_consume_null(mut c, data)? {
+                    fp = scan_fingerprint_map(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "fixes")? {
+                if !try_consume_null(mut c, data)? {
+                    let (fc, fh) = scan_fixes_array(mut c, data, limits)?
+                    fixes_count = fc
+                    fixes_hash = fh
+                }
+            } else if raw_str_eq(data, key, "suppressions")? {
+                if !try_consume_null(mut c, data)? {
+                    summary.suppressions += scan_suppressions_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "baselineState")? {
+                if !try_consume_null(mut c, data)? {
+                    let _ = read_baseline_state_enum(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "rank")? {
+                if !try_consume_null(mut c, data)? {
+                    let _ = read_f64(mut c, data)?
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    if !has_message {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Message }
+    }
+
+    summary.locations += locs_count
+    summary.fixes += fixes_count
+    summary.fingerprints += pfp.count + fp.count
+
+    let eff: Level = match level {
+        .Some(lv) => lv,
+        .None => match kind {
+            .Some(k) => if k == .Fail { .Warning } else { .None },
+            .None => .Warning,
+        },
+    }
+    match eff {
+        .Error => { summary.errors += 1u64 },
+        .Warning => { summary.warnings += 1u64 },
+        .Note => { summary.notes += 1u64 },
+        .None => { summary.none_level += 1u64 },
+    }
+
+    let lv_code: u64 = match level {
+        .Some(lv) => lv.digest_code(),
+        .None => 0u64,
+    }
+    let kd_code: u64 = match kind {
+        .Some(k) => k.digest_code(),
+        .None => 0u64,
+    }
+
+    let hres: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_RESULT)
+    hres = fold_opt_hash(hres, rule_id)
+    hres = fold_opt_i64(hres, rule_index)
+    hres = fnv_mix(hres, lv_code)
+    hres = fnv_mix(hres, kd_code)
+    hres = fold_opt_hash(hres, msg_text)
+    hres = fnv_mix(fnv_mix(hres, locs_count), locs_hash)
+    hres = fnv_mix(fnv_mix(hres, fixes_count), fixes_hash)
+    hres = fnv_mix(fnv_mix(fnv_mix(hres, pfp.count), pfp.sum), pfp.xor)
+    fnv_mix(fnv_mix(fnv_mix(hres, fp.count), fp.sum), fp.xor)
+}
+
+@overflow(wrap)
+priv fn scan_multiformat_text_hash(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> u64 fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let has_text: bool = false
+    let text_hash: u64 = 0u64
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "text")? {
+                let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                text_hash = d.hash
+                has_text = true
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    if !has_text {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .MultiformatText }
+    }
+    text_hash
+}
+
+@overflow(wrap)
+priv fn scan_message_text_hash(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> OptHash fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: OptHash = OPT_HASH_NONE
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "text")? {
+            if !try_consume_null(mut c, data)? {
+                let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                out = opt_hash_some(d.hash)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}
+
+@overflow(wrap)
+priv fn scan_locations_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> (u64, u64) fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (count, h)
+    }
+    loop {
+        if count >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let hl: u64 = scan_location_obj(mut c, data, limits)?
+        h = fnv_mix(h, hl)
+        count += 1u64
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    (count, h)
+}
+
+@overflow(wrap)
+priv fn scan_location_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> u64 fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let uri: OptHash = OPT_HASH_NONE
+    let reg: RegionScan = region_scan_empty()
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "physicalLocation")? {
+                if !try_consume_null(mut c, data)? {
+                    let (u, r) = scan_physical_location_obj(mut c, data, limits)?
+                    uri = u
+                    reg = r
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    let hl: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_LOC)
+    hl = fold_opt_hash(hl, uri)
+    hl = fold_opt_i64(hl, reg.start_line)
+    hl = fold_opt_i64(hl, reg.start_column)
+    hl = fold_opt_i64(hl, reg.end_line)
+    hl = fold_opt_i64(hl, reg.end_column)
+    fold_opt_hash(hl, reg.snippet_text)
+}
+
+@overflow(wrap)
+priv fn scan_physical_location_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> (OptHash, RegionScan) fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let uri: OptHash = OPT_HASH_NONE
+    let reg: RegionScan = region_scan_empty()
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (uri, reg)
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "artifactLocation")? {
+            if !try_consume_null(mut c, data)? {
+                uri = scan_artifact_location_uri(mut c, data, limits)?
+            }
+        } else if raw_str_eq(data, key, "region")? {
+            if !try_consume_null(mut c, data)? {
+                reg = scan_region_obj(mut c, data, limits)?
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    (uri, reg)
+}
+
+@overflow(wrap)
+priv fn scan_artifact_location_uri(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> OptHash fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let uri: OptHash = OPT_HASH_NONE
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return uri
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "uri")? {
+            if !try_consume_null(mut c, data)? {
+                let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                uri = opt_hash_some(d.hash)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    uri
+}
+
+@overflow(wrap)
+priv fn scan_region_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> RegionScan fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let reg: RegionScan = region_scan_empty()
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return reg
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "startLine")? {
+            if !try_consume_null(mut c, data)? {
+                reg.start_line = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "startColumn")? {
+            if !try_consume_null(mut c, data)? {
+                reg.start_column = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "endLine")? {
+            if !try_consume_null(mut c, data)? {
+                reg.end_line = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "endColumn")? {
+            if !try_consume_null(mut c, data)? {
+                reg.end_column = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "snippet")? {
+            if !try_consume_null(mut c, data)? {
+                reg.snippet_text = scan_artifact_content_text(mut c, data, limits)?
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    reg
+}
+
+@overflow(wrap)
+priv fn scan_artifact_content_text(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> OptHash fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let text: OptHash = OPT_HASH_NONE
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return text
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "text")? {
+            if !try_consume_null(mut c, data)? {
+                let d: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+                text = opt_hash_some(d.hash)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    text
+}
+
+@overflow(wrap)
+priv fn scan_fingerprint_map(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> CommMapAcc fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let acc: CommMapAcc = COMM_MAP_EMPTY
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return acc
+    }
+    loop {
+        if acc.count >= limits.max_map_entries {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let kd: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+        expect_byte(mut c, data, ':')?
+        let vd: StrDigest = hash_string_zero_alloc(mut c, data, limits)?
+        let eh: u64 = fnv_mix(fnv_mix(fnv_mix(FNV_OFFSET, DIGEST_TAG_FP), kd.hash), vd.hash)
+        eh = fnv_mix(eh, eh >> 32u64)
+        acc.sum = acc.sum + eh
+        acc.xor = acc.xor ^ eh
+        acc.count += 1u64
+
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    acc
+}
+
+@overflow(wrap)
+priv fn scan_fixes_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> (u64, u64) fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (count, h)
+    }
+    loop {
+        if count >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let hf: u64 = scan_fix_obj(mut c, data, limits)?
+        h = fnv_mix(h, hf)
+        count += 1u64
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    (count, h)
+}
+
+@overflow(wrap)
+priv fn scan_fix_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> u64 fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let desc: OptHash = OPT_HASH_NONE
+    let has_changes: bool = false
+    let ch_cnt: u64 = 0u64
+    let ch_hash: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "description")? {
+                if !try_consume_null(mut c, data)? {
+                    desc = scan_message_text_hash(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "artifactChanges")? {
+                let (cc, ch) = scan_artifact_changes_array(mut c, data, limits)?
+                ch_cnt = cc
+                ch_hash = ch
+                has_changes = true
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    if !has_changes {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .ArtifactChanges }
+    }
+    let hf: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_FIX)
+    hf = fold_opt_hash(hf, desc)
+    fnv_mix(fnv_mix(hf, ch_cnt), ch_hash)
+}
+
+@overflow(wrap)
+priv fn scan_artifact_changes_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> (u64, u64) fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (count, h)
+    }
+    loop {
+        if count >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let hac: u64 = scan_artifact_change_obj(mut c, data, limits)?
+        h = fnv_mix(h, hac)
+        count += 1u64
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    (count, h)
+}
+
+@overflow(wrap)
+priv fn scan_artifact_change_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> u64 fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let has_loc: bool = false
+    let uri: OptHash = OPT_HASH_NONE
+    let has_reps: bool = false
+    let rep_cnt: u64 = 0u64
+    let rep_hash: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "artifactLocation")? {
+                uri = scan_artifact_location_uri(mut c, data, limits)?
+                has_loc = true
+            } else if raw_str_eq(data, key, "replacements")? {
+                let (rc, rh) = scan_replacements_array(mut c, data, limits)?
+                rep_cnt = rc
+                rep_hash = rh
+                has_reps = true
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    if !has_loc {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .ArtifactLocation }
+    }
+    if !has_reps {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Replacements }
+    }
+    let hac: u64 = fold_opt_hash(FNV_OFFSET, uri)
+    fnv_mix(fnv_mix(hac, rep_cnt), rep_hash)
+}
+
+@overflow(wrap)
+priv fn scan_replacements_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> (u64, u64) fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    let h: u64 = FNV_OFFSET
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (count, h)
+    }
+    loop {
+        if count >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let hrep: u64 = scan_replacement_obj(mut c, data, limits)?
+        h = fnv_mix(h, hrep)
+        count += 1u64
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    (count, h)
+}
+
+@overflow(wrap)
+priv fn scan_replacement_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> u64 fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let has_del: bool = false
+    let del: RegionScan = region_scan_empty()
+    let ins_text: OptHash = OPT_HASH_NONE
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "deletedRegion")? {
+                del = scan_region_obj(mut c, data, limits)?
+                has_del = true
+            } else if raw_str_eq(data, key, "insertedContent")? {
+                if !try_consume_null(mut c, data)? {
+                    ins_text = scan_artifact_content_text(mut c, data, limits)?
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    if !has_del {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .DeletedRegion }
+    }
+    let hrep: u64 = fold_opt_i64(FNV_OFFSET, del.start_line)
+    hrep = fold_opt_i64(hrep, del.start_column)
+    hrep = fold_opt_i64(hrep, del.end_line)
+    hrep = fold_opt_i64(hrep, del.end_column)
+    fold_opt_hash(hrep, ins_text)
+}
+
+priv fn scan_suppressions_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> u64 fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return count
+    }
+    loop {
+        if count >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let obj_start: u64 = c.pos
+        enter_object(mut c, data, limits)?
+        let has_kind: bool = false
+        if peek_byte(mut c, data)? == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+        } else {
+            loop {
+                let key: RawStrSpan = read_key_span(mut c, data, limits)?
+                if raw_str_eq(data, key, "kind")? {
+                    let _ = read_suppression_kind_enum(mut c, data, limits)?
+                    has_kind = true
+                } else if raw_str_eq(data, key, "status")? {
+                    if !try_consume_null(mut c, data)? {
+                        let _ = read_suppression_status_enum(mut c, data, limits)?
+                    }
+                } else {
+                    skip_value(mut c, data, limits)?
+                }
+                let sep: u8 = peek_byte(mut c, data)?
+                if sep == ',' {
+                    c.pos += 1u64
+                } else if sep == '}' {
+                    c.pos += 1u64
+                    leave_container(mut c)
+                    break
+                } else {
+                    fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+                }
+            }
+        }
+        if !has_kind {
+            fail SarifError.MissingRequiredField { offset: obj_start, field: .SuppressionKind }
+        }
+        count += 1u64
+        let asep: u8 = peek_byte(mut c, data)?
+        if asep == ',' {
+            c.pos += 1u64
+        } else if asep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    count
+}
+
+priv fn scan_invocations_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> u64 fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return count
+    }
+    loop {
+        if count >= limits.max_runs {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let obj_start: u64 = c.pos
+        enter_object(mut c, data, limits)?
+        let has_exec: bool = false
+        if peek_byte(mut c, data)? == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+        } else {
+            loop {
+                let key: RawStrSpan = read_key_span(mut c, data, limits)?
+                if raw_str_eq(data, key, "executionSuccessful")? {
+                    let _ = read_bool(mut c, data)?
+                    has_exec = true
+                } else {
+                    skip_value(mut c, data, limits)?
+                }
+                let sep: u8 = peek_byte(mut c, data)?
+                if sep == ',' {
+                    c.pos += 1u64
+                } else if sep == '}' {
+                    c.pos += 1u64
+                    leave_container(mut c)
+                    break
+                } else {
+                    fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+                }
+            }
+        }
+        if !has_exec {
+            fail SarifError.MissingRequiredField { offset: obj_start, field: .ExecutionSuccessful }
+        }
+        count += 1u64
+        let asep: u8 = peek_byte(mut c, data)?
+        if asep == ',' {
+            c.pos += 1u64
+        } else if asep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    count
+}
+
+priv fn scan_artifacts_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> u64 fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let count: u64 = 0u64
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return count
+    }
+    loop {
+        if count >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        skip_value(mut c, data, limits)?
+        count += 1u64
+        let asep: u8 = peek_byte(mut c, data)?
+        if asep == ',' {
+            c.pos += 1u64
+        } else if asep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    count
+}

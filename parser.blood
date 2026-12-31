@@ -1,0 +1,1646 @@
+/// Direct streaming OASIS SARIF v2.1.0 JSON parser over `[u8]` with zero intermediate
+/// `JsonValue` DOM allocations and full defensive `SarifLimits` enforcement.
+namespace sarif_report
+
+/// Parse an OASIS SARIF v2.1.0 JSON string into a `SarifLog` using default limits.
+pub fn parse(input: str) -> SarifLog fails { SarifError } {
+    let b: [u8] = input
+    parse_with_limits(b, SarifLimits.default())?
+}
+
+/// Parse an OASIS SARIF v2.1.0 UTF-8 JSON byte slice into a `SarifLog` using default limits.
+pub fn parse_bytes(data: [u8]) -> SarifLog fails { SarifError } {
+    parse_with_limits(data, SarifLimits.default())?
+}
+
+/// Parse an OASIS SARIF v2.1.0 UTF-8 JSON byte slice into a `SarifLog` with custom limits.
+pub fn parse_with_limits(data: [u8], limits: SarifLimits) -> SarifLog fails { SarifError } {
+    let c: JsonCursor = JsonCursor.new()
+    skip_ws(mut c, data)
+    if c.pos >= data.len() {
+        fail SarifError.EmptyInput
+    }
+    let log: SarifLog = parse_log_obj(mut c, data, limits)?
+    skip_ws(mut c, data)
+    if c.pos < data.len() {
+        fail SarifError.TrailingData { offset: c.pos }
+    }
+    log
+}
+
+// ---------------------------------------------------------------------------
+// Root & Run Parsers
+// ---------------------------------------------------------------------------
+
+priv fn parse_log_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> SarifLog fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let schema: Option<str> = .None
+    let version: str = ""
+    let has_version: bool = false
+    let runs: Vec<Run> = []
+    let has_runs: bool = false
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "version")? {
+                let vpos: u64 = c.pos
+                let vstr: str = read_string(mut c, data, limits)?
+                if vstr != SARIF_VERSION_2_1_0 {
+                    fail SarifError.UnsupportedVersion { offset: vpos }
+                }
+                version = vstr
+                has_version = true
+            } else if raw_str_eq(data, key, "runs")? {
+                runs = parse_runs_array(mut c, data, limits)?
+                has_runs = true
+            } else if raw_str_eq(data, key, "$$schema")? {
+                if !try_consume_null(mut c, data)? {
+                    schema = .Some(read_string(mut c, data, limits)?)
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    if !has_version {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Version }
+    }
+    if !has_runs {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Runs }
+    }
+    SarifLog { schema: schema, version: version, runs: runs }
+}
+
+priv fn parse_runs_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<Run> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<Run> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_runs {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_run_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_run_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Run fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let tool: Option<Tool> = .None
+    let invocations: Vec<Invocation> = []
+    let artifacts: Vec<Artifact> = []
+    let results: Vec<Result> = []
+    let automation_details: Option<RunAutomationDetails> = .None
+    let column_kind: Option<ColumnKind> = .None
+    let language: Option<str> = .None
+    let baseline_guid: Option<str> = .None
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "tool")? {
+                tool = .Some(parse_tool_obj(mut c, data, limits)?)
+            } else if raw_str_eq(data, key, "results")? {
+                if !try_consume_null(mut c, data)? {
+                    results = parse_results_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "invocations")? {
+                if !try_consume_null(mut c, data)? {
+                    invocations = parse_invocations_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "artifacts")? {
+                if !try_consume_null(mut c, data)? {
+                    artifacts = parse_artifacts_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "automationDetails")? {
+                if !try_consume_null(mut c, data)? {
+                    automation_details = .Some(parse_automation_details_obj(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "columnKind")? {
+                if !try_consume_null(mut c, data)? {
+                    column_kind = .Some(read_column_kind_enum(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "language")? {
+                if !try_consume_null(mut c, data)? {
+                    language = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "baselineGuid")? {
+                if !try_consume_null(mut c, data)? {
+                    baseline_guid = .Some(read_string(mut c, data, limits)?)
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    let .Some(t) = tool else {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Tool }
+    }
+    Run {
+        tool: t,
+        invocations: invocations,
+        artifacts: artifacts,
+        results: results,
+        automation_details: automation_details,
+        column_kind: column_kind,
+        language: language,
+        baseline_guid: baseline_guid,
+    }
+}
+
+priv fn parse_automation_details_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> RunAutomationDetails fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: RunAutomationDetails = RunAutomationDetails {}
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "id")? {
+            if !try_consume_null(mut c, data)? {
+                out.id = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "guid")? {
+            if !try_consume_null(mut c, data)? {
+                out.guid = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "correlationGuid")? {
+            if !try_consume_null(mut c, data)? {
+                out.correlation_guid = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "description")? {
+            if !try_consume_null(mut c, data)? {
+                out.description = .Some(parse_message_obj(mut c, data, limits)?)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Tool, ToolComponent & ReportingDescriptor
+// ---------------------------------------------------------------------------
+
+priv fn parse_tool_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Tool fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let driver: Option<ToolComponent> = .None
+    let extensions: Vec<ToolComponent> = []
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "driver")? {
+                driver = .Some(parse_tool_component_obj(mut c, data, limits)?)
+            } else if raw_str_eq(data, key, "extensions")? {
+                if !try_consume_null(mut c, data)? {
+                    enter_array(mut c, data, limits)?
+                    if peek_byte(mut c, data)? == ']' {
+                        c.pos += 1u64
+                        leave_container(mut c)
+                    } else {
+                        loop {
+                            if extensions.len() >= limits.max_runs {
+                                fail SarifError.LimitExceeded { offset: c.pos }
+                            }
+                            extensions.push(parse_tool_component_obj(mut c, data, limits)?)
+                            let asep: u8 = peek_byte(mut c, data)?
+                            if asep == ',' {
+                                c.pos += 1u64
+                            } else if asep == ']' {
+                                c.pos += 1u64
+                                leave_container(mut c)
+                                break
+                            } else {
+                                fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+                            }
+                        }
+                    }
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    let .Some(drv) = driver else {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Driver }
+    }
+    Tool { driver: drv, extensions: extensions }
+}
+
+priv fn parse_tool_component_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> ToolComponent fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let name: str = ""
+    let has_name: bool = false
+    let full_name: Option<str> = .None
+    let version: Option<str> = .None
+    let semantic_version: Option<str> = .None
+    let organization: Option<str> = .None
+    let information_uri: Option<str> = .None
+    let download_uri: Option<str> = .None
+    let guid: Option<str> = .None
+    let rules: Vec<ReportingDescriptor> = []
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "name")? {
+                name = read_string(mut c, data, limits)?
+                has_name = true
+            } else if raw_str_eq(data, key, "fullName")? {
+                if !try_consume_null(mut c, data)? {
+                    full_name = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "version")? {
+                if !try_consume_null(mut c, data)? {
+                    version = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "semanticVersion")? {
+                if !try_consume_null(mut c, data)? {
+                    semantic_version = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "organization")? {
+                if !try_consume_null(mut c, data)? {
+                    organization = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "informationUri")? {
+                if !try_consume_null(mut c, data)? {
+                    information_uri = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "downloadUri")? {
+                if !try_consume_null(mut c, data)? {
+                    download_uri = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "guid")? {
+                if !try_consume_null(mut c, data)? {
+                    guid = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "rules")? {
+                if !try_consume_null(mut c, data)? {
+                    rules = parse_rules_array(mut c, data, limits)?
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    if !has_name {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .DriverName }
+    }
+    ToolComponent {
+        name: name,
+        full_name: full_name,
+        version: version,
+        semantic_version: semantic_version,
+        organization: organization,
+        information_uri: information_uri,
+        download_uri: download_uri,
+        guid: guid,
+        rules: rules,
+    }
+}
+
+priv fn parse_rules_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<ReportingDescriptor> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<ReportingDescriptor> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_rules {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_rule_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_rule_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> ReportingDescriptor fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let id: str = ""
+    let has_id: bool = false
+    let name: Option<str> = .None
+    let short_description: Option<MultiformatMessageString> = .None
+    let full_description: Option<MultiformatMessageString> = .None
+    let help_uri: Option<str> = .None
+    let default_level: Option<Level> = .None
+    let default_enabled: Option<bool> = .None
+    let default_rank: Option<f64> = .None
+    let tags: Vec<str> = []
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "id")? {
+                id = read_string(mut c, data, limits)?
+                has_id = true
+            } else if raw_str_eq(data, key, "name")? {
+                if !try_consume_null(mut c, data)? {
+                    name = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "shortDescription")? {
+                if !try_consume_null(mut c, data)? {
+                    short_description = .Some(parse_multiformat_obj(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "fullDescription")? {
+                if !try_consume_null(mut c, data)? {
+                    full_description = .Some(parse_multiformat_obj(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "helpUri")? {
+                if !try_consume_null(mut c, data)? {
+                    help_uri = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "defaultConfiguration")? {
+                if !try_consume_null(mut c, data)? {
+                    let (dlv, den, drk) = parse_reporting_config_obj(mut c, data, limits)?
+                    default_level = dlv
+                    default_enabled = den
+                    default_rank = drk
+                }
+            } else if raw_str_eq(data, key, "properties")? {
+                if !try_consume_null(mut c, data)? {
+                    tags = parse_property_bag_tags(mut c, data, limits)?
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    if !has_id {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .RuleId }
+    }
+    ReportingDescriptor {
+        id: id,
+        name: name,
+        short_description: short_description,
+        full_description: full_description,
+        help_uri: help_uri,
+        default_level: default_level,
+        default_enabled: default_enabled,
+        default_rank: default_rank,
+        tags: tags,
+    }
+}
+
+priv fn parse_reporting_config_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> (Option<Level>, Option<bool>, Option<f64>) fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let dlv: Option<Level> = .None
+    let den: Option<bool> = .None
+    let drk: Option<f64> = .None
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return (dlv, den, drk)
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "level")? {
+            if !try_consume_null(mut c, data)? {
+                dlv = .Some(read_level_enum(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "enabled")? {
+            if !try_consume_null(mut c, data)? {
+                den = .Some(read_bool(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "rank")? {
+            if !try_consume_null(mut c, data)? {
+                drk = .Some(read_f64(mut c, data)?)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    (dlv, den, drk)
+}
+
+priv fn parse_property_bag_tags(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<str> fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let tags: Vec<str> = []
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return tags
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "tags")? {
+            if !try_consume_null(mut c, data)? {
+                tags = parse_string_array(mut c, data, limits)?
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    tags
+}
+
+// ---------------------------------------------------------------------------
+// Results, Locations, Regions, Messages, Fixes & Suppressions
+// ---------------------------------------------------------------------------
+
+priv fn parse_results_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<Result> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<Result> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_results {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_result_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_result_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Result fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let rule_id: Option<str> = .None
+    let rule_index: Option<i64> = .None
+    let level: Option<Level> = .None
+    let kind: Option<ResultKind> = .None
+    let message: Option<Message> = .None
+    let locations: Vec<Location> = []
+    let related_locations: Vec<Location> = []
+    let fingerprints: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let partial_fingerprints: std.BTreeMap<str, str> = std.BTreeMap.new()
+    let fixes: Vec<Fix> = []
+    let suppressions: Vec<Suppression> = []
+    let rank: Option<f64> = .None
+    let baseline_state: Option<BaselineState> = .None
+    let guid: Option<str> = .None
+    let correlation_guid: Option<str> = .None
+    let occurrence_count: Option<i64> = .None
+
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "ruleId")? {
+                if !try_consume_null(mut c, data)? {
+                    rule_id = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "ruleIndex")? {
+                if !try_consume_null(mut c, data)? {
+                    rule_index = .Some(read_i64(mut c, data)?)
+                }
+            } else if raw_str_eq(data, key, "level")? {
+                if !try_consume_null(mut c, data)? {
+                    level = .Some(read_level_enum(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "kind")? {
+                if !try_consume_null(mut c, data)? {
+                    kind = .Some(read_result_kind_enum(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "message")? {
+                message = .Some(parse_message_obj(mut c, data, limits)?)
+            } else if raw_str_eq(data, key, "locations")? {
+                if !try_consume_null(mut c, data)? {
+                    locations = parse_locations_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "relatedLocations")? {
+                if !try_consume_null(mut c, data)? {
+                    related_locations = parse_locations_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "fingerprints")? {
+                if !try_consume_null(mut c, data)? {
+                    fingerprints = parse_string_map(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "partialFingerprints")? {
+                if !try_consume_null(mut c, data)? {
+                    partial_fingerprints = parse_string_map(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "fixes")? {
+                if !try_consume_null(mut c, data)? {
+                    fixes = parse_fixes_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "suppressions")? {
+                if !try_consume_null(mut c, data)? {
+                    suppressions = parse_suppressions_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "rank")? {
+                if !try_consume_null(mut c, data)? {
+                    rank = .Some(read_f64(mut c, data)?)
+                }
+            } else if raw_str_eq(data, key, "baselineState")? {
+                if !try_consume_null(mut c, data)? {
+                    baseline_state = .Some(read_baseline_state_enum(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "guid")? {
+                if !try_consume_null(mut c, data)? {
+                    guid = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "correlationGuid")? {
+                if !try_consume_null(mut c, data)? {
+                    correlation_guid = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "occurrenceCount")? {
+                if !try_consume_null(mut c, data)? {
+                    occurrence_count = .Some(read_i64(mut c, data)?)
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+
+    let .Some(msg) = message else {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Message }
+    }
+    Result {
+        rule_id: rule_id,
+        rule_index: rule_index,
+        level: level,
+        kind: kind,
+        message: msg,
+        locations: locations,
+        related_locations: related_locations,
+        fingerprints: fingerprints,
+        partial_fingerprints: partial_fingerprints,
+        fixes: fixes,
+        suppressions: suppressions,
+        rank: rank,
+        baseline_state: baseline_state,
+        guid: guid,
+        correlation_guid: correlation_guid,
+        occurrence_count: occurrence_count,
+    }
+}
+
+priv fn parse_multiformat_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> MultiformatMessageString fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let text: str = ""
+    let has_text: bool = false
+    let markdown: Option<str> = .None
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "text")? {
+                text = read_string(mut c, data, limits)?
+                has_text = true
+            } else if raw_str_eq(data, key, "markdown")? {
+                if !try_consume_null(mut c, data)? {
+                    markdown = .Some(read_string(mut c, data, limits)?)
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    if !has_text {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .MultiformatText }
+    }
+    MultiformatMessageString { text: text, markdown: markdown }
+}
+
+priv fn parse_message_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Message fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: Message = Message.empty()
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "text")? {
+            if !try_consume_null(mut c, data)? {
+                out.text = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "markdown")? {
+            if !try_consume_null(mut c, data)? {
+                out.markdown = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "id")? {
+            if !try_consume_null(mut c, data)? {
+                out.id = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "arguments")? {
+            if !try_consume_null(mut c, data)? {
+                out.arguments = parse_string_array(mut c, data, limits)?
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}
+
+priv fn parse_locations_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<Location> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<Location> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_location_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_location_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Location fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: Location = Location {}
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "id")? {
+            if !try_consume_null(mut c, data)? {
+                out.id = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "physicalLocation")? {
+            if !try_consume_null(mut c, data)? {
+                out.physical_location = .Some(parse_physical_location_obj(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "message")? {
+            if !try_consume_null(mut c, data)? {
+                out.message = .Some(parse_message_obj(mut c, data, limits)?)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}
+
+priv fn parse_physical_location_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> PhysicalLocation fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: PhysicalLocation = PhysicalLocation.empty()
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "artifactLocation")? {
+            if !try_consume_null(mut c, data)? {
+                out.artifact_location = .Some(parse_artifact_location_obj(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "region")? {
+            if !try_consume_null(mut c, data)? {
+                out.r#region = .Some(parse_region_obj(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "contextRegion")? {
+            if !try_consume_null(mut c, data)? {
+                out.context_region = .Some(parse_region_obj(mut c, data, limits)?)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}
+
+priv fn parse_artifact_location_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> ArtifactLocation fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: ArtifactLocation = ArtifactLocation.empty()
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "uri")? {
+            if !try_consume_null(mut c, data)? {
+                out.uri = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "uriBaseId")? {
+            if !try_consume_null(mut c, data)? {
+                out.uri_base_id = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "index")? {
+            if !try_consume_null(mut c, data)? {
+                out.index = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "description")? {
+            if !try_consume_null(mut c, data)? {
+                out.description = .Some(parse_message_obj(mut c, data, limits)?)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}
+
+priv fn parse_region_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Region fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: Region = Region.empty()
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "startLine")? {
+            if !try_consume_null(mut c, data)? {
+                out.start_line = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "startColumn")? {
+            if !try_consume_null(mut c, data)? {
+                out.start_column = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "endLine")? {
+            if !try_consume_null(mut c, data)? {
+                out.end_line = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "endColumn")? {
+            if !try_consume_null(mut c, data)? {
+                out.end_column = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "charOffset")? {
+            if !try_consume_null(mut c, data)? {
+                out.char_offset = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "charLength")? {
+            if !try_consume_null(mut c, data)? {
+                out.char_length = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "byteOffset")? {
+            if !try_consume_null(mut c, data)? {
+                out.byte_offset = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "byteLength")? {
+            if !try_consume_null(mut c, data)? {
+                out.byte_length = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "snippet")? {
+            if !try_consume_null(mut c, data)? {
+                out.snippet = .Some(parse_artifact_content_obj(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "sourceLanguage")? {
+            if !try_consume_null(mut c, data)? {
+                out.source_language = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "message")? {
+            if !try_consume_null(mut c, data)? {
+                out.message = .Some(parse_message_obj(mut c, data, limits)?)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}
+
+priv fn parse_artifact_content_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> ArtifactContent fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: ArtifactContent = ArtifactContent {}
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "text")? {
+            if !try_consume_null(mut c, data)? {
+                out.text = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "binary")? {
+            if !try_consume_null(mut c, data)? {
+                out.binary = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "rendered")? {
+            if !try_consume_null(mut c, data)? {
+                out.rendered = .Some(parse_multiformat_obj(mut c, data, limits)?)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Fixes, Suppressions, Invocations & Artifacts
+// ---------------------------------------------------------------------------
+
+priv fn parse_fixes_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<Fix> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<Fix> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_fix_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_fix_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Fix fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let description: Option<Message> = .None
+    let changes: Vec<ArtifactChange> = []
+    let has_changes: bool = false
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "description")? {
+                if !try_consume_null(mut c, data)? {
+                    description = .Some(parse_message_obj(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "artifactChanges")? {
+                changes = parse_artifact_changes_array(mut c, data, limits)?
+                has_changes = true
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    if !has_changes {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .ArtifactChanges }
+    }
+    Fix { description: description, artifact_changes: changes }
+}
+
+priv fn parse_artifact_changes_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<ArtifactChange> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<ArtifactChange> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_artifact_change_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_artifact_change_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> ArtifactChange fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let loc: Option<ArtifactLocation> = .None
+    let reps: Vec<Replacement> = []
+    let has_reps: bool = false
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "artifactLocation")? {
+                loc = .Some(parse_artifact_location_obj(mut c, data, limits)?)
+            } else if raw_str_eq(data, key, "replacements")? {
+                reps = parse_replacements_array(mut c, data, limits)?
+                has_reps = true
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    let .Some(aloc) = loc else {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .ArtifactLocation }
+    }
+    if !has_reps {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .Replacements }
+    }
+    ArtifactChange { artifact_location: aloc, replacements: reps }
+}
+
+priv fn parse_replacements_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<Replacement> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<Replacement> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_replacement_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_replacement_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Replacement fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let deleted: Option<Region> = .None
+    let inserted: Option<ArtifactContent> = .None
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "deletedRegion")? {
+                deleted = .Some(parse_region_obj(mut c, data, limits)?)
+            } else if raw_str_eq(data, key, "insertedContent")? {
+                if !try_consume_null(mut c, data)? {
+                    inserted = .Some(parse_artifact_content_obj(mut c, data, limits)?)
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    let .Some(del) = deleted else {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .DeletedRegion }
+    }
+    Replacement { deleted_region: del, inserted_content: inserted }
+}
+
+priv fn parse_suppressions_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<Suppression> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<Suppression> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_suppression_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_suppression_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Suppression fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let kind: Option<SuppressionKind> = .None
+    let status: Option<SuppressionStatus> = .None
+    let justification: Option<str> = .None
+    let guid: Option<str> = .None
+    let location: Option<Location> = .None
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "kind")? {
+                kind = .Some(read_suppression_kind_enum(mut c, data, limits)?)
+            } else if raw_str_eq(data, key, "status")? {
+                if !try_consume_null(mut c, data)? {
+                    status = .Some(read_suppression_status_enum(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "justification")? {
+                if !try_consume_null(mut c, data)? {
+                    justification = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "guid")? {
+                if !try_consume_null(mut c, data)? {
+                    guid = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "location")? {
+                if !try_consume_null(mut c, data)? {
+                    location = .Some(parse_location_obj(mut c, data, limits)?)
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    let .Some(sk) = kind else {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .SuppressionKind }
+    }
+    Suppression {
+        kind: sk,
+        status: status,
+        justification: justification,
+        guid: guid,
+        location: location,
+    }
+}
+
+priv fn parse_invocations_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<Invocation> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<Invocation> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_runs {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_invocation_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_invocation_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Invocation fails { SarifError } {
+    let obj_start: u64 = c.pos
+    enter_object(mut c, data, limits)?
+    let exec_ok: bool = false
+    let has_exec: bool = false
+    let exit_code: Option<i64> = .None
+    let command_line: Option<str> = .None
+    let arguments: Vec<str> = []
+    let working_directory: Option<ArtifactLocation> = .None
+    let start_time_utc: Option<str> = .None
+    let end_time_utc: Option<str> = .None
+    let machine: Option<str> = .None
+    let account: Option<str> = .None
+    let process_id: Option<i64> = .None
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+    } else {
+        loop {
+            let key: RawStrSpan = read_key_span(mut c, data, limits)?
+            if raw_str_eq(data, key, "executionSuccessful")? {
+                exec_ok = read_bool(mut c, data)?
+                has_exec = true
+            } else if raw_str_eq(data, key, "exitCode")? {
+                if !try_consume_null(mut c, data)? {
+                    exit_code = .Some(read_i64(mut c, data)?)
+                }
+            } else if raw_str_eq(data, key, "commandLine")? {
+                if !try_consume_null(mut c, data)? {
+                    command_line = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "arguments")? {
+                if !try_consume_null(mut c, data)? {
+                    arguments = parse_string_array(mut c, data, limits)?
+                }
+            } else if raw_str_eq(data, key, "workingDirectory")? {
+                if !try_consume_null(mut c, data)? {
+                    working_directory = .Some(parse_artifact_location_obj(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "startTimeUtc")? {
+                if !try_consume_null(mut c, data)? {
+                    start_time_utc = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "endTimeUtc")? {
+                if !try_consume_null(mut c, data)? {
+                    end_time_utc = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "machine")? {
+                if !try_consume_null(mut c, data)? {
+                    machine = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "account")? {
+                if !try_consume_null(mut c, data)? {
+                    account = .Some(read_string(mut c, data, limits)?)
+                }
+            } else if raw_str_eq(data, key, "processId")? {
+                if !try_consume_null(mut c, data)? {
+                    process_id = .Some(read_i64(mut c, data)?)
+                }
+            } else {
+                skip_value(mut c, data, limits)?
+            }
+            let sep: u8 = peek_byte(mut c, data)?
+            if sep == ',' {
+                c.pos += 1u64
+            } else if sep == '}' {
+                c.pos += 1u64
+                leave_container(mut c)
+                break
+            } else {
+                fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+            }
+        }
+    }
+    if !has_exec {
+        fail SarifError.MissingRequiredField { offset: obj_start, field: .ExecutionSuccessful }
+    }
+    Invocation {
+        execution_successful: exec_ok,
+        exit_code: exit_code,
+        command_line: command_line,
+        arguments: arguments,
+        working_directory: working_directory,
+        start_time_utc: start_time_utc,
+        end_time_utc: end_time_utc,
+        machine: machine,
+        account: account,
+        process_id: process_id,
+    }
+}
+
+priv fn parse_artifacts_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<Artifact> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<Artifact> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_locations {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(parse_artifact_obj(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_artifact_obj(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Artifact fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: Artifact = Artifact.empty()
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        let key: RawStrSpan = read_key_span(mut c, data, limits)?
+        if raw_str_eq(data, key, "location")? {
+            if !try_consume_null(mut c, data)? {
+                out.location = .Some(parse_artifact_location_obj(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "description")? {
+            if !try_consume_null(mut c, data)? {
+                out.description = .Some(parse_message_obj(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "parentIndex")? {
+            if !try_consume_null(mut c, data)? {
+                out.parent_index = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "offset")? {
+            if !try_consume_null(mut c, data)? {
+                out.offset = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "length")? {
+            if !try_consume_null(mut c, data)? {
+                out.length = .Some(read_i64(mut c, data)?)
+            }
+        } else if raw_str_eq(data, key, "mimeType")? {
+            if !try_consume_null(mut c, data)? {
+                out.mime_type = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "encoding")? {
+            if !try_consume_null(mut c, data)? {
+                out.encoding = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "sourceLanguage")? {
+            if !try_consume_null(mut c, data)? {
+                out.source_language = .Some(read_string(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "contents")? {
+            if !try_consume_null(mut c, data)? {
+                out.contents = .Some(parse_artifact_content_obj(mut c, data, limits)?)
+            }
+        } else if raw_str_eq(data, key, "hashes")? {
+            if !try_consume_null(mut c, data)? {
+                out.hashes = parse_string_map(mut c, data, limits)?
+            }
+        } else if raw_str_eq(data, key, "roles")? {
+            if !try_consume_null(mut c, data)? {
+                out.roles = parse_string_array(mut c, data, limits)?
+            }
+        } else if raw_str_eq(data, key, "lastModifiedTimeUtc")? {
+            if !try_consume_null(mut c, data)? {
+                out.last_modified_time_utc = .Some(read_string(mut c, data, limits)?)
+            }
+        } else {
+            skip_value(mut c, data, limits)?
+        }
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// Generic String Arrays & String Maps
+// ---------------------------------------------------------------------------
+
+priv fn parse_string_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Vec<str> fails { SarifError } {
+    enter_array(mut c, data, limits)?
+    let out: Vec<str> = []
+    if peek_byte(mut c, data)? == ']' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_map_entries {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        out.push(read_string(mut c, data, limits)?)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == ']' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+        }
+    }
+    out
+}
+
+priv fn parse_string_map(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> std.BTreeMap<str, str> fails { SarifError } {
+    enter_object(mut c, data, limits)?
+    let out: std.BTreeMap<str, str> = std.BTreeMap.new()
+    if peek_byte(mut c, data)? == '}' {
+        c.pos += 1u64
+        leave_container(mut c)
+        return out
+    }
+    loop {
+        if out.len() >= limits.max_map_entries {
+            fail SarifError.LimitExceeded { offset: c.pos }
+        }
+        let k: str = read_string(mut c, data, limits)?
+        expect_byte(mut c, data, ':')?
+        let v: str = read_string(mut c, data, limits)?
+        out.insert(move k, move v)
+        let sep: u8 = peek_byte(mut c, data)?
+        if sep == ',' {
+            c.pos += 1u64
+        } else if sep == '}' {
+            c.pos += 1u64
+            leave_container(mut c)
+            break
+        } else {
+            fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+        }
+    }
+    out
+}

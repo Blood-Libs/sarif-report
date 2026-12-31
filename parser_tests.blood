@@ -1,0 +1,730 @@
+/// Comprehensive parser, escape decoding, error rejection, limits, and JSON writer
+/// round-trip tests for `sarif_report`.
+namespace sarif_report
+
+priv fn assert_parse_err(json: str) {
+    let failed: bool = false
+    let _ = parse(json) catch {
+        SarifError.EmptyInput
+        | SarifError.UnexpectedEof { .. }
+        | SarifError.UnexpectedByte { .. }
+        | SarifError.ExpectedChar { .. }
+        | SarifError.ExpectedString { .. }
+        | SarifError.ExpectedObject { .. }
+        | SarifError.ExpectedArray { .. }
+        | SarifError.ExpectedNumber { .. }
+        | SarifError.ExpectedBool { .. }
+        | SarifError.InvalidEscape { .. }
+        | SarifError.InvalidUnicodeEscape { .. }
+        | SarifError.UnpairedSurrogate { .. }
+        | SarifError.ControlCharInString { .. }
+        | SarifError.InvalidUtf8 { .. }
+        | SarifError.InvalidNumber { .. }
+        | SarifError.InvalidLiteral { .. }
+        | SarifError.TrailingData { .. }
+        | SarifError.MissingRequiredField { .. }
+        | SarifError.InvalidEnumValue { .. }
+        | SarifError.UnsupportedVersion { .. }
+        | SarifError.DepthLimitExceeded { .. }
+        | SarifError.LimitExceeded { .. } => {
+            failed = true
+            SarifLog.new()
+        },
+    }
+    assert failed
+}
+
+test "parse_minimal_sarif_v2_1_0" {
+    let raw: str = r#"{"$schema":"https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json","version":"2.1.0","runs":[]}"#
+    let log: SarifLog = parse(raw)?
+    assert log.version == "2.1.0"
+    assert log.schema == .Some(SARIF_SCHEMA_URL)
+    assert log.runs.is_empty()
+    assert log.total_results() == 0u64
+    assert log.total_rules() == 0u64
+}
+
+test "parse_full_multi_run_sarif_model" {
+    let raw: str = r#"{
+  "$schema": "https://example.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "StaticGuard",
+          "fullName": "StaticGuard Analyzer 3.4",
+          "version": "3.4.1",
+          "semanticVersion": "3.4.1+build.12",
+          "organization": "Example Security",
+          "informationUri": "https://example.org/staticguard",
+          "downloadUri": "https://example.org/staticguard/releases",
+          "guid": "11111111-2222-3333-4444-555555555555",
+          "rules": [
+            {
+              "id": "SG001",
+              "name": "SqlInjection",
+              "shortDescription": { "text": "Untrusted input reaches SQL query" },
+              "fullDescription": {
+                "text": "Concatenating user input into SQL statements enables injection.",
+                "markdown": "Use **parameterized** queries."
+              },
+              "helpUri": "https://example.org/rules/SG001",
+              "defaultConfiguration": {
+                "level": "error",
+                "enabled": true,
+                "rank": 92.5
+              },
+              "properties": {
+                "tags": ["security", "CWE-89", "owasp-top10"],
+                "precision": "very-high"
+              }
+            }
+          ]
+        },
+        "extensions": [
+          {
+            "name": "StaticGuard-SQL",
+            "version": "1.2.0"
+          }
+        ]
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true,
+          "exitCode": 0,
+          "commandLine": "staticguard --strict src/",
+          "arguments": ["--strict", "src/"],
+          "workingDirectory": { "uri": "file:///repo/" },
+          "startTimeUtc": "2026-12-01T10:00:00Z",
+          "endTimeUtc": "2026-12-01T10:00:04Z",
+          "machine": "ci-runner-01",
+          "account": "ci",
+          "processId": 4242
+        }
+      ],
+      "artifacts": [
+        {
+          "location": { "uri": "src/db/query.rs", "uriBaseId": "SRCROOT", "index": 0 },
+          "mimeType": "text/x-rust",
+          "encoding": "UTF-8",
+          "sourceLanguage": "rust",
+          "length": 1820,
+          "hashes": { "sha-256": "abcdef0123456789" },
+          "roles": ["analysisTarget"]
+        }
+      ],
+      "automationDetails": {
+        "id": "nightly/2026-12-01",
+        "guid": "aaaa1111-bbbb-2222-cccc-333333333333",
+        "description": { "text": "Nightly security scan" }
+      },
+      "columnKind": "utf16CodeUnits",
+      "language": "en-US",
+      "baselineGuid": "99999999-8888-7777-6666-555555555555",
+      "results": [
+        {
+          "ruleId": "SG001",
+          "ruleIndex": 0,
+          "level": "error",
+          "kind": "fail",
+          "message": {
+            "text": "SQL query built from tainted variable 'user_id'",
+            "id": "default",
+            "arguments": ["user_id"]
+          },
+          "locations": [
+            {
+              "id": 1,
+              "physicalLocation": {
+                "artifactLocation": { "uri": "src/db/query.rs", "uriBaseId": "SRCROOT", "index": 0 },
+                "region": {
+                  "startLine": 42,
+                  "startColumn": 9,
+                  "endLine": 42,
+                  "endColumn": 54,
+                  "byteOffset": 1024,
+                  "byteLength": 45,
+                  "snippet": { "text": "let q = format!(\"SELECT * FROM u WHERE id={}\", user_id);" },
+                  "sourceLanguage": "rust"
+                },
+                "contextRegion": {
+                  "startLine": 40,
+                  "endLine": 44
+                }
+              },
+              "message": { "text": "Sink invocation" }
+            }
+          ],
+          "relatedLocations": [
+            {
+              "id": 2,
+              "physicalLocation": {
+                "artifactLocation": { "uri": "src/http/handler.rs" },
+                "region": { "startLine": 15, "startColumn": 5 }
+              },
+              "message": { "text": "Taint source" }
+            }
+          ],
+          "fingerprints": { "primary": "fp-001" },
+          "partialFingerprints": { "primaryLocationLineHash": "9f86d081884c" },
+          "fixes": [
+            {
+              "description": { "text": "Use bound SQL parameter" },
+              "artifactChanges": [
+                {
+                  "artifactLocation": { "uri": "src/db/query.rs" },
+                  "replacements": [
+                    {
+                      "deletedRegion": { "startLine": 42, "startColumn": 9, "endLine": 42, "endColumn": 54 },
+                      "insertedContent": { "text": "let q = sql_bind(\"SELECT * FROM u WHERE id=?\", user_id);" }
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "suppressions": [
+            {
+              "kind": "inSource",
+              "status": "underReview",
+              "justification": "Pending migration to query builder"
+            }
+          ],
+          "rank": 95.25,
+          "baselineState": "new",
+          "guid": "res-guid-1",
+          "occurrenceCount": 1
+        }
+      ]
+    },
+    {
+      "tool": { "driver": { "name": "LintFast", "version": "0.9.0" } },
+      "columnKind": "unicodeCodePoints",
+      "results": []
+    }
+  ]
+}"#
+
+    let log: SarifLog = parse(raw)?
+    assert log.runs.len() == 2u64
+    assert log.total_rules() == 1u64
+    assert log.total_results() == 1u64
+
+    let r0: view Run = log.runs[0u64]
+    assert r0.tool.driver.name == "StaticGuard"
+    assert r0.tool.driver.version == .Some("3.4.1")
+    assert r0.tool.driver.semantic_version == .Some("3.4.1+build.12")
+    assert r0.tool.driver.organization == .Some("Example Security")
+    assert r0.tool.extensions.len() == 1u64
+    assert r0.tool.extensions[0u64].name == "StaticGuard-SQL"
+    assert r0.column_kind == .Some(.Utf16CodeUnits)
+    assert r0.language == .Some("en-US")
+    assert r0.invocations.len() == 1u64
+    assert r0.invocations[0u64].execution_successful
+    assert r0.invocations[0u64].exit_code == .Some(0i64)
+    assert r0.invocations[0u64].process_id == .Some(4242i64)
+    assert r0.artifacts.len() == 1u64
+    assert r0.artifacts[0u64].hashes.get_cloned("sha-256") == .Some("abcdef0123456789")
+    assert r0.artifacts[0u64].roles.len() == 1u64
+
+    let rule: view ReportingDescriptor = r0.tool.driver.rules[0u64]
+    assert rule.id == "SG001"
+    assert rule.name == .Some("SqlInjection")
+    assert rule.default_level == .Some(.Error)
+    assert rule.default_enabled == .Some(true)
+    assert rule.tags.len() == 3u64
+    assert rule.tags[1u64] == "CWE-89"
+
+    let res: view Result = r0.results[0u64]
+    assert res.rule_id == .Some("SG001")
+    assert res.rule_index == .Some(0i64)
+    assert res.level == .Some(.Error)
+    assert res.kind == .Some(.Fail)
+    assert res.baseline_state == .Some(.New)
+    assert res.occurrence_count == .Some(1i64)
+    assert res.locations.len() == 1u64
+    assert res.related_locations.len() == 1u64
+    assert res.fingerprints.get_cloned("primary") == .Some("fp-001")
+    assert res.partial_fingerprints.get_cloned("primaryLocationLineHash") == .Some("9f86d081884c")
+    assert res.fixes.len() == 1u64
+    assert res.fixes[0u64].artifact_changes.len() == 1u64
+    assert res.fixes[0u64].artifact_changes[0u64].replacements.len() == 1u64
+    assert res.suppressions.len() == 1u64
+    assert res.suppressions[0u64].kind == .InSource
+    assert res.suppressions[0u64].status == .Some(.UnderReview)
+
+    assert log.runs[1u64].column_kind == .Some(.UnicodeCodePoints)
+    assert validate_sarif(log).is_empty()
+}
+
+test "parse_rfc8259_escapes_and_utf16_surrogate_pairs" {
+    let raw: str = r#"{
+  "ver\u0073ion": "2.1.0",
+  "runs": [
+    {
+      "tool": { "driver": { "name": "Esc\t\"Tool\"\\/\b\f\r\n" } },
+      "results": [
+        {
+          "ruleId": "R\u0031",
+          "level": "\u0065rror",
+          "message": { "text": "Caf\u00e9 \u4e2d\u6587 Rocket:\uD83D\uDE80 Clef:\uD834\uDD1E" }
+        }
+      ]
+    }
+  ]
+}"#
+    let log: SarifLog = parse(raw)?
+    assert log.runs[0u64].tool.driver.name == "Esc\t\"Tool\"\\/\u{08}\u{0c}\r\n"
+    let res: view Result = log.runs[0u64].results[0u64]
+    assert res.rule_id == .Some("R1")
+    assert res.level == .Some(.Error)
+    assert res.message.text == .Some("Café 中文 Rocket:🚀 Clef:𝄞")
+
+    // Digest parity between DOM parser and zero-alloc scanner even with escaped keys & surrogates.
+    let raw_bytes: [u8] = raw
+    let summary: SarifSummary = scan_sarif_summary(raw_bytes)?
+    assert summary.digest == digest_log(log)
+}
+
+test "parse_all_result_levels_kinds_and_baseline_states" {
+    let raw: str = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": { "driver": { "name": "EnumCheck" } },
+      "results": [
+        { "level": "error", "kind": "fail", "baselineState": "new", "message": { "text": "1" } },
+        { "level": "warning", "kind": "open", "baselineState": "unchanged", "message": { "text": "2" } },
+        { "level": "note", "kind": "review", "baselineState": "updated", "message": { "text": "3" } },
+        { "level": "none", "kind": "pass", "baselineState": "absent", "message": { "text": "4" } },
+        { "kind": "informational", "message": { "text": "5" } },
+        { "kind": "notApplicable", "message": { "text": "6" } }
+      ]
+    }
+  ]
+}"#
+    let log: SarifLog = parse(raw)?
+    let rs: view Vec<Result> = log.runs[0u64].results
+    assert rs.len() == 6u64
+    assert rs[0u64].level == .Some(.Error) && rs[0u64].kind == .Some(.Fail) && rs[0u64].baseline_state == .Some(.New)
+    assert rs[1u64].level == .Some(.Warning) && rs[1u64].kind == .Some(.Open) && rs[1u64].baseline_state == .Some(.Unchanged)
+    assert rs[2u64].level == .Some(.Note) && rs[2u64].kind == .Some(.Review) && rs[2u64].baseline_state == .Some(.Updated)
+    assert rs[3u64].level == .Some(.None) && rs[3u64].kind == .Some(.Pass) && rs[3u64].baseline_state == .Some(.Absent)
+    assert rs[4u64].kind == .Some(.Informational)
+    assert rs[5u64].kind == .Some(.NotApplicable)
+}
+
+test "parse_key_order_invariance_and_digest_parity" {
+    let a: str = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": { "driver": { "name": "Checker", "version": "1.0", "rules": [{ "id": "R1", "name": "RuleOne", "shortDescription": { "text": "Desc" }, "helpUri": "https://example.org/r1", "properties": { "tags": ["a", "b"] } }] } },
+      "results": [
+        {
+          "ruleId": "R1",
+          "ruleIndex": 0,
+          "level": "warning",
+          "kind": "fail",
+          "message": { "text": "Found issue" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "src/a.rs" }, "region": { "startLine": 10, "startColumn": 2, "endLine": 10, "endColumn": 12, "snippet": { "text": "x = 1;" } } } }],
+          "partialFingerprints": { "k1": "v1", "k2": "v2" },
+          "fixes": [{ "description": { "text": "Fix it" }, "artifactChanges": [{ "artifactLocation": { "uri": "src/a.rs" }, "replacements": [{ "deletedRegion": { "startLine": 10, "startColumn": 2, "endLine": 10, "endColumn": 12 }, "insertedContent": { "text": "x = 2;" } }] }] }]
+        }
+      ]
+    }
+  ]
+}"#
+    let b: str = r#"{
+  "runs": [
+    {
+      "results": [
+        {
+          "fixes": [{ "artifactChanges": [{ "replacements": [{ "insertedContent": { "text": "x = 2;" }, "deletedRegion": { "endColumn": 12, "endLine": 10, "startColumn": 2, "startLine": 10 } }], "artifactLocation": { "uri": "src/a.rs" } }], "description": { "text": "Fix it" } }],
+          "partialFingerprints": { "k2": "v2", "k1": "v1" },
+          "locations": [{ "physicalLocation": { "region": { "snippet": { "text": "x = 1;" }, "endColumn": 12, "endLine": 10, "startColumn": 2, "startLine": 10 }, "artifactLocation": { "uri": "src/a.rs" } } }],
+          "message": { "text": "Found issue" },
+          "kind": "fail",
+          "level": "warning",
+          "ruleIndex": 0,
+          "ruleId": "R1"
+        }
+      ],
+      "tool": { "driver": { "rules": [{ "properties": { "tags": ["a", "b"] }, "helpUri": "https://example.org/r1", "shortDescription": { "text": "Desc" }, "name": "RuleOne", "id": "R1" }], "version": "1.0", "name": "Checker" } }
+    }
+  ],
+  "version": "2.1.0"
+}"#
+    let log_a: SarifLog = parse(a)?
+    let log_b: SarifLog = parse(b)?
+    assert log_a == log_b
+    let da: u64 = digest_log(log_a)
+    let db: u64 = digest_log(log_b)
+    assert da == db
+    let ab: [u8] = a
+    let bb: [u8] = b
+    assert scan_sarif_summary(ab)?.digest == da
+    assert scan_sarif_summary(bb)?.digest == da
+}
+
+test "parse_explicit_null_optional_fields_and_unknown_nested_props" {
+    let raw: str = r#"{
+  "$schema": null,
+  "version": "2.1.0",
+  "inlineExternalProperties": [{ "extra": [1, -2.5e+3, true, false, null, { "k": "v" }] }],
+  "runs": [
+    {
+      "tool": { "driver": { "name": "NullSafe", "version": null, "rules": null } },
+      "invocations": null,
+      "artifacts": null,
+      "automationDetails": null,
+      "columnKind": null,
+      "results": [
+        {
+          "ruleId": null,
+          "ruleIndex": null,
+          "level": null,
+          "kind": null,
+          "message": { "text": "ok", "markdown": null, "id": null, "arguments": null },
+          "locations": null,
+          "fixes": null,
+          "partialFingerprints": null,
+          "fingerprints": null,
+          "rank": null,
+          "baselineState": null,
+          "properties": { "nested": { "arr": [1, 2, 3], "flag": false } }
+        }
+      ]
+    }
+  ]
+}"#
+    let log: SarifLog = parse(raw)?
+    assert log.schema.is_none()
+    assert log.runs[0u64].results.len() == 1u64
+    let rb: [u8] = raw
+    let sm: SarifSummary = scan_sarif_summary(rb)?
+    assert sm.digest == digest_log(log)
+}
+
+test "reject_empty_and_unsupported_version" {
+    assert_parse_err("")
+    assert_parse_err("   \t\r\n  ")
+    assert_parse_err(r#"{"version":"2.0.0","runs":[]}"#)
+    assert_parse_err(r#"{"version":"1.0.0","runs":[]}"#)
+    assert_parse_err(r#"{"version":210,"runs":[]}"#)
+}
+
+test "reject_missing_required_fields" {
+    // Missing version / runs
+    assert_parse_err(r#"{"runs":[]}"#)
+    assert_parse_err(r#"{"version":"2.1.0"}"#)
+    // Missing tool / driver / driver.name
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{}}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{}}}]}"#)
+    // Missing rule.id / multiformat.text
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T","rules":[{}]}}}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T","rules":[{"id":"R1","shortDescription":{}}]}}}]}"#)
+    // Missing result.message
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{}]}]}"#)
+    // Missing fix.artifactChanges / artifactLocation / replacements / deletedRegion
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"message":{"text":"x"},"fixes":[{}]}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"message":{"text":"x"},"fixes":[{"artifactChanges":[{"replacements":[]}]}]}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"message":{"text":"x"},"fixes":[{"artifactChanges":[{"artifactLocation":{}}]}]}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"message":{"text":"x"},"fixes":[{"artifactChanges":[{"artifactLocation":{},"replacements":[{}]}]}]}]}]}"#)
+    // Missing invocation.executionSuccessful / suppression.kind
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"invocations":[{}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"message":{"text":"x"},"suppressions":[{}]}]}]}"#)
+}
+
+test "reject_invalid_escapes_surrogates_control_chars_and_utf8" {
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"bad\xescape"}}}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"bad\u123"}}}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"bad\uZZZZ"}}}]}"#)
+    // Lone high surrogate
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"\uD83D"}}}]}"#)
+    // High surrogate followed by non-low surrogate
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"\uD83D\u0041"}}}]}"#)
+    // Lone low surrogate
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"\uDE80"}}}]}"#)
+    // Raw unescaped newline inside JSON string
+    assert_parse_err("{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"a\nb\"}}}]}")
+    // Invalid raw UTF-8 byte sequence inside string
+    let bad_utf8: std.bytes.Bytes = std.bytes.Bytes.new()
+    bad_utf8.push_str("{\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"")
+    bad_utf8.push_byte(0xffu8)
+    bad_utf8.push_byte(0xfeu8)
+    bad_utf8.push_str("\"}}}]}")
+    let res: std.Result<SarifLog, SarifError> = try parse_bytes(bad_utf8.view_of())
+    assert res is .Err(SarifError.InvalidUtf8 { .. })
+}
+
+test "reject_invalid_numbers_enums_trailing_data_and_commas" {
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"ruleIndex":01,"message":{"text":"a"}}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"rank":1.,"message":{"text":"a"}}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"rank":1e,"message":{"text":"a"}}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"ruleIndex":99999999999999999999999,"message":{"text":"a"}}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"level":"critical","message":{"text":"a"}}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"kind":"bogus","message":{"text":"a"}}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"columnKind":"bytes"}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"baselineState":"old","message":{"text":"a"}}]}]}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[]} extra"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[],}"#)
+    assert_parse_err(r#"{"version":"2.1.0","runs":[],"unknown":{"bad":tru}}"#)
+}
+
+test "enforce_defensive_sarif_limits" {
+    let raw: str = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"ToolName","rules":[{"id":"R1"},{"id":"R2"}]}},"results":[{"message":{"text":"m1"}},{"message":{"text":"m2"}}]}]}"#
+    let raw_bytes: [u8] = raw
+
+    // max_runs exceeded
+    let lim_runs: SarifLimits = SarifLimits { max_runs: 0u64 }
+    let r_runs: std.Result<SarifLog, SarifError> = try parse_with_limits(raw_bytes, lim_runs)
+    assert r_runs is .Err(SarifError.LimitExceeded { .. })
+
+    // max_rules exceeded
+    let lim_rules: SarifLimits = SarifLimits { max_rules: 1u64 }
+    let r_rules: std.Result<SarifLog, SarifError> = try parse_with_limits(raw_bytes, lim_rules)
+    assert r_rules is .Err(SarifError.LimitExceeded { .. })
+
+    // max_results exceeded
+    let lim_res: SarifLimits = SarifLimits { max_results: 1u64 }
+    let r_res: std.Result<SarifLog, SarifError> = try parse_with_limits(raw_bytes, lim_res)
+    assert r_res is .Err(SarifError.LimitExceeded { .. })
+
+    // max_string_bytes exceeded
+    let lim_str: SarifLimits = SarifLimits { max_string_bytes: 5u64 }
+    let r_str: std.Result<SarifLog, SarifError> = try parse_with_limits(raw_bytes, lim_str)
+    assert r_str is .Err(SarifError.LimitExceeded { .. })
+
+    // max_depth exceeded
+    let lim_depth: SarifLimits = SarifLimits { max_depth: 3u64 }
+    let r_depth: std.Result<SarifLog, SarifError> = try parse_with_limits(raw_bytes, lim_depth)
+    assert r_depth is .Err(SarifError.DepthLimitExceeded { .. })
+}
+
+test "writer_compact_and_pretty_round_trip" {
+    let log: SarifLog = SarifLog.new()
+    let run: Run = Run.new("CodeProbe")
+    run.tool.driver.version = .Some("2.5.0")
+    run.tool.driver.information_uri = .Some("https://example.org/codeprobe")
+    run.column_kind = .Some(.Utf16CodeUnits)
+    run.invocations.push(Invocation {
+        execution_successful: true,
+        exit_code: .Some(0i64),
+        command_line: .Some("codeprobe --all \"src/a\\b\""),
+        working_directory: .Some(ArtifactLocation.from_uri("file:///project/")),
+    })
+
+    let rule: ReportingDescriptor = ReportingDescriptor {
+        id: "CP101",
+        name: .Some("UncheckedAlloc"),
+        short_description: .Some(MultiformatMessageString.from_text("Check allocation \"bounds\"\nand\ttabs")),
+        help_uri: .Some("https://example.org/rules/CP101"),
+        default_level: .Some(.Warning),
+        default_enabled: .Some(true),
+        default_rank: .Some(75.5),
+        tags: ["memory", "safety"],
+    }
+    run.tool.driver.rules.push(move rule)
+
+    let res: Result = Result.new(Message.from_text("Line 1\nLine 2\t\"quoted\" \\ ctrl:\u{01}\u{1f} 🚀"))
+    res.rule_id = .Some("CP101")
+    res.rule_index = .Some(0i64)
+    res.level = .Some(.Error)
+    res.kind = .Some(.Fail)
+    res.baseline_state = .Some(.New)
+    res.rank = .Some(88.25)
+    let reg: Region = Region.lines(12i64, 4i64, 12i64, 28i64)
+    reg.snippet = .Some(ArtifactContent.from_text("let buf = alloc(n);"))
+    res.locations.push(Location.physical("src/mem/pool.rs", move reg))
+    res.partial_fingerprints.insert("lineHash", "deadbeef01")
+    res.fingerprints.insert("stableId", "fp-cp101-12")
+    let fx: Fix = Fix {
+        description: .Some(Message.from_text("Use checked_alloc")),
+        artifact_changes: [
+            ArtifactChange {
+                artifact_location: ArtifactLocation.from_uri("src/mem/pool.rs"),
+                replacements: [
+                    Replacement {
+                        deleted_region: Region.lines(12i64, 11i64, 12i64, 16i64),
+                        inserted_content: .Some(ArtifactContent.from_text("checked_alloc")),
+                    },
+                ],
+            },
+        ],
+    }
+    res.fixes.push(move fx)
+    run.results.push(move res)
+    log.runs.push(move run)
+
+    let compact: str = to_json(log)?
+    let pretty: str = to_json_pretty(log)?
+    assert pretty.contains("\n  ")
+    assert compact.contains("\"$$schema\"")
+
+    let parsed_compact: SarifLog = parse(compact)?
+    let parsed_pretty: SarifLog = parse(pretty)?
+    assert parsed_compact == log
+    assert parsed_pretty == log
+
+    let cb: [u8] = compact
+    let pb: [u8] = pretty
+    assert scan_sarif_summary(cb)?.digest == digest_log(log)
+    assert scan_sarif_summary(pb)?.digest == digest_log(log)
+}
+
+test "writer_escapes_all_rfc8259_control_chars" {
+    let log: SarifLog = SarifLog.new()
+    let run: Run = Run.new("CtrlTest")
+    let msg: str = "\u{00}\u{07}\u{08}\u{09}\u{0a}\u{0b}\u{0c}\u{0d}\u{1b}\u{1f}\"\\"
+    run.results.push(Result.new(Message.from_text(msg)))
+    log.runs.push(move run)
+
+    let json: str = to_json(log)?
+    assert json.contains("\\u0000")
+    assert json.contains("\\u0007")
+    assert json.contains("\\b")
+    assert json.contains("\\t")
+    assert json.contains("\\n")
+    assert json.contains("\\u000b")
+    assert json.contains("\\f")
+    assert json.contains("\\r")
+    assert json.contains("\\u001b")
+    assert json.contains("\\u001f")
+    let back: SarifLog = parse(json)?
+    assert back == log
+}
+
+test "parse_and_write_i64_extremes_and_scientific_rank" {
+    let raw: str = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": { "driver": { "name": "NumEdge" } },
+      "results": [
+        {
+          "ruleIndex": -1,
+          "occurrenceCount": 9223372036854775807,
+          "rank": 1.5e1,
+          "message": { "text": "edge nums" },
+          "locations": [
+            {
+              "id": -9223372036854775808,
+              "physicalLocation": {
+                "region": { "startLine": 1, "byteOffset": 0, "byteLength": 100 }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+    let log: SarifLog = parse(raw)?
+    let res: view Result = log.runs[0u64].results[0u64]
+    assert res.rule_index == .Some(-1i64)
+    assert res.occurrence_count == .Some(std.i64.MAX)
+    assert res.locations[0u64].id == .Some(std.i64.MIN)
+    assert res.rank == .Some(15.0)
+
+    let bytes: Vec<u8> = to_json_bytes(log)
+    let reparsed: SarifLog = parse_bytes(bytes.view_of())?
+    assert reparsed == log
+}
+
+test "parse_and_round_trip_artifacts_and_suppression_location" {
+    let raw: str = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": { "driver": { "name": "ArtCheck" } },
+      "artifacts": [
+        {
+          "location": { "uri": "src/main.rs", "uriBaseId": "SRC" },
+          "description": { "text": "Entry file" },
+          "parentIndex": -1,
+          "offset": 0,
+          "length": 512,
+          "mimeType": "text/x-rust",
+          "encoding": "UTF-8",
+          "sourceLanguage": "rust",
+          "contents": { "text": "fn main() {}", "binary": "Zm4gbWFpbigpIHt9" },
+          "hashes": { "md5": "001122", "sha-256": "aabbcc" },
+          "roles": ["analysisTarget", "modified"],
+          "lastModifiedTimeUtc": "2026-12-30T12:00:00Z"
+        }
+      ],
+      "results": [
+        {
+          "message": { "text": "Suppressed warning" },
+          "suppressions": [
+            {
+              "kind": "inSource",
+              "status": "accepted",
+              "justification": "Intentional test fixture",
+              "guid": "sup-1234",
+              "location": {
+                "physicalLocation": {
+                  "artifactLocation": { "uri": "src/main.rs", "index": 0 },
+                  "region": { "startLine": 1, "startColumn": 1, "endLine": 1, "endColumn": 12 }
+                }
+              }
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}"#
+    let log: SarifLog = parse(raw)?
+    assert validate_sarif(log).is_empty()
+    let pretty4: str = to_json_pretty_with_indent(log, 4u64)?
+    assert pretty4.contains("\n    ")
+    let back: SarifLog = parse(pretty4)?
+    assert back == log
+}
+
+test "parse_long_simd_whitespace_and_long_strings" {
+    let raw: str = "                                        \n\t  \r\n                                        {\"version\":\"2.1.0\",\"runs\":[{\"tool\":{\"driver\":{\"name\":\"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\"}},\"results\":[{\"message\":{\"text\":\"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef\\nend\"}}]}]}                                        "
+    let log: SarifLog = parse(raw)?
+    assert log.runs[0u64].tool.driver.name.len() == 64u64
+    let rb: [u8] = raw
+    let sm: SarifSummary = scan_sarif_summary(rb)?
+    assert sm.digest == digest_log(log)
+}
+
+test "span_primitives_and_enum_round_trip" {
+    let sp: Span = Span.new(4u64, 9u64)
+    assert sp.len() == 5u64
+    assert !sp.is_empty()
+    assert Span.EMPTY.is_empty()
+    let data: [u8] = "0123hello9"
+    assert slice_eq_str(sp.slice(data), "hello")
+    assert Level.from_bytes(Level.Error.as_str()) == .Some(.Error)
+    assert Level.from_bytes(Level.Warning.as_str()) == .Some(.Warning)
+    assert Level.from_bytes(Level.Note.as_str()) == .Some(.Note)
+    assert Level.from_bytes(Level.None.as_str()) == .Some(.None)
+    assert ResultKind.from_bytes(ResultKind.NotApplicable.as_str()) == .Some(.NotApplicable)
+    assert ResultKind.from_bytes(ResultKind.Informational.as_str()) == .Some(.Informational)
+    assert BaselineState.from_bytes(BaselineState.Updated.as_str()) == .Some(.Updated)
+    assert ColumnKind.from_bytes(ColumnKind.UnicodeCodePoints.as_str()) == .Some(.UnicodeCodePoints)
+    assert SuppressionKind.from_bytes(SuppressionKind.External.as_str()) == .Some(.External)
+    assert SuppressionStatus.from_bytes(SuppressionStatus.Accepted.as_str()) == .Some(.Accepted)
+}
+
+test "writer_nan_and_inf_rank_safe_fallback" {
+    let log: SarifLog = SarifLog.new()
+    let run: Run = Run.new("RankFallback")
+    let res: Result = Result.new(Message.from_text("check"))
+    res.rank = .Some(std.f64.from_bits(std.f64.INF))
+    run.results.push(move res)
+    log.runs.push(move run)
+
+    let issues: Vec<ValidationIssue> = validate_sarif(log)
+    assert !issues.is_empty()
+    let json: str = to_json(log)?
+    let parsed: SarifLog = parse(json)?
+    assert parsed.runs[0u64].results[0u64].rank == .Some(0.0)
+}

@@ -1,0 +1,265 @@
+/// Core error diagnostics, defensive parsing limits, byte spans, and FNV-1a 64-bit
+/// hashing primitives for the `sarif_report` OASIS SARIF v2.1.0 codec.
+namespace sarif_report
+
+/// OASIS SARIF format version string supported by this library.
+pub const SARIF_VERSION_2_1_0: str = "2.1.0"
+
+/// Official OASIS SARIF v2.1.0 Errata 01 JSON Schema URI.
+pub const SARIF_SCHEMA_URL: str = "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json"
+
+/// FNV-1a 64-bit offset basis (`14695981039346656037`).
+pub const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325u64
+
+/// FNV-1a 64-bit prime (`1099511628211`).
+pub const FNV_PRIME: u64 = 0x0100_0000_01b3u64
+
+/// Canonical digest domain tags shared between the DOM digester and zero-alloc scanner.
+pub const DIGEST_TAG_LOG: u64 = 0x01u64
+pub const DIGEST_TAG_RUN: u64 = 0x02u64
+pub const DIGEST_TAG_RULE: u64 = 0x03u64
+pub const DIGEST_TAG_RESULT: u64 = 0x04u64
+pub const DIGEST_TAG_LOC: u64 = 0x05u64
+pub const DIGEST_TAG_FP: u64 = 0x06u64
+pub const DIGEST_TAG_FIX: u64 = 0x07u64
+
+/// Half-open byte span `[start, end)` within a borrowed `[u8]` slice.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Empty byte span at offset 0.
+pub const Span.EMPTY: Span = Span { start: 0u64, end: 0u64 }
+
+/// Construct a byte span `[start, end)`.
+@inline(always)
+pub fn Span.new(start: u64, end: u64) -> Span {
+    Span { start: start, end: end }
+}
+
+/// Byte length of this span.
+@inline(always)
+pub fn Span.len(s: Span) -> u64 {
+    if s.end >= s.start { s.end - s.start } else { 0u64 }
+}
+
+/// True iff this span has zero length.
+@inline(always)
+pub fn Span.is_empty(s: Span) -> bool {
+    s.end <= s.start
+}
+
+/// Borrow the underlying slice for this span.
+@inline(always)
+pub fn Span.slice(s: Span, data: [u8]) -> [u8] {
+    if s.start <= s.end && s.end <= data.len() {
+        data[s.start..s.end]
+    } else {
+        []
+    }
+}
+
+/// Defensive parser limits guarding against deeply nested or oversized untrusted SARIF logs.
+@derive(Copy, Eq, Show)
+pub struct SarifLimits {
+    /// Maximum JSON container nesting depth (`{ ... }`, `[ ... ]`).
+    pub max_depth: u64 = 64u64,
+    /// Maximum number of `runs` entries in a SARIF log.
+    pub max_runs: u64 = 1024u64,
+    /// Maximum number of `rules` entries per `ToolComponent`.
+    pub max_rules: u64 = 65536u64,
+    /// Maximum number of `results` entries per `Run`.
+    pub max_results: u64 = 1_000_000u64,
+    /// Maximum number of `locations` / `relatedLocations` per `Result`.
+    pub max_locations: u64 = 65536u64,
+    /// Maximum decoded byte length for a single JSON string.
+    pub max_string_bytes: u64 = 16_777_216u64,
+    /// Maximum number of entries in a map (`fingerprints`, `partialFingerprints`, `hashes`).
+    pub max_map_entries: u64 = 65536u64,
+}
+
+/// Construct default defensive SARIF parsing limits.
+pub fn SarifLimits.default() -> SarifLimits {
+    SarifLimits {}
+}
+
+/// Required OASIS SARIF v2.1.0 fields checked during streaming and DOM parsing.
+@derive(Copy, Eq, Show)
+pub enum RequiredField {
+    Version,
+    Runs,
+    Tool,
+    Driver,
+    DriverName,
+    RuleId,
+    Message,
+    MultiformatText,
+    ArtifactChanges,
+    ArtifactLocation,
+    Replacements,
+    DeletedRegion,
+    ExecutionSuccessful,
+    SuppressionKind,
+}
+
+/// Structured error returned by the SARIF JSON parser, streaming scanner, and writer.
+@derive(Copy, Eq, Show)
+pub enum SarifError {
+    /// Input buffer is empty or contains only whitespace.
+    EmptyInput,
+    /// Reached end of input before a JSON token or SARIF construct completed.
+    UnexpectedEof { offset: u64 },
+    /// Encountered an unexpected byte at `offset`.
+    UnexpectedByte { offset: u64, byte: u8 },
+    /// Expected a specific ASCII delimiter byte at `offset`.
+    ExpectedChar { offset: u64, expected: u8 },
+    /// Expected a JSON string token at `offset`.
+    ExpectedString { offset: u64 },
+    /// Expected a JSON object `{ ... }` at `offset`.
+    ExpectedObject { offset: u64 },
+    /// Expected a JSON array `[ ... ]` at `offset`.
+    ExpectedArray { offset: u64 },
+    /// Expected a JSON integer or floating-point number at `offset`.
+    ExpectedNumber { offset: u64 },
+    /// Expected a JSON boolean (`true` / `false`) at `offset`.
+    ExpectedBool { offset: u64 },
+    /// Invalid backslash escape sequence inside a JSON string.
+    InvalidEscape { offset: u64 },
+    /// Invalid `\uXXXX` hexadecimal Unicode escape sequence.
+    InvalidUnicodeEscape { offset: u64 },
+    /// Unpaired UTF-16 high or low surrogate escape in a JSON string.
+    UnpairedSurrogate { offset: u64 },
+    /// Unescaped ASCII control character (`< 0x20`) inside a JSON string.
+    ControlCharInString { offset: u64 },
+    /// Raw string bytes failed UTF-8 validation.
+    InvalidUtf8 { offset: u64 },
+    /// Malformed or out-of-range JSON number literal.
+    InvalidNumber { offset: u64 },
+    /// Malformed JSON keyword literal (`true`, `false`, `null`).
+    InvalidLiteral { offset: u64 },
+    /// Non-whitespace bytes remain after the top-level SARIF root object.
+    TrailingData { offset: u64 },
+    /// Required SARIF v2.1.0 object property is missing.
+    MissingRequiredField { offset: u64, field: RequiredField },
+    /// SARIF enum string value is not valid per OASIS SARIF v2.1.0.
+    InvalidEnumValue { offset: u64 },
+    /// Top-level `version` is not `"2.1.0"`.
+    UnsupportedVersion { offset: u64 },
+    /// JSON container nesting exceeded `SarifLimits.max_depth`.
+    DepthLimitExceeded { offset: u64 },
+    /// Collection count or string byte length exceeded `SarifLimits`.
+    LimitExceeded { offset: u64 },
+}
+
+// ---------------------------------------------------------------------------
+// FNV-1a 64-bit Hashing Primitives (Zero-Alloc)
+// ---------------------------------------------------------------------------
+
+/// Fold a single 64-bit word into an FNV-1a 64-bit state.
+@inline(always)
+@overflow(wrap)
+pub fn fnv_mix(h: u64, v: u64) -> u64 {
+    (h ^ v) * FNV_PRIME
+}
+
+/// Fold a byte slice into an FNV-1a 64-bit state.
+@inline(always)
+@overflow(wrap)
+pub fn fnv_fold_bytes(h0: u64, b: [u8]) -> u64 {
+    let h: u64 = h0
+    let i: u64 = 0u64
+    let n: u64 = b.len()
+    while i < n {
+        h = (h ^ b[i].to_u64()) * FNV_PRIME
+        i += 1u64
+    }
+    h
+}
+
+/// Canonical string hash: `fnv_mix(fnv_fold_bytes(FNV_OFFSET, bytes), bytes.len())`.
+@inline(always)
+@overflow(wrap)
+pub fn fnv_hash_bytes(b: [u8]) -> u64 {
+    fnv_mix(fnv_fold_bytes(FNV_OFFSET, b), b.len())
+}
+
+/// Canonical string hash over a `str`.
+@inline(always)
+@overflow(wrap)
+pub fn fnv_hash_str(s: str) -> u64 {
+    let b: [u8] = s
+    fnv_hash_bytes(b)
+}
+
+/// Fold a single Unicode scalar value `cp` as its UTF-8 bytes into `(h, byte_len)`.
+@inline(always)
+@overflow(wrap)
+pub fn fnv_fold_cp_utf8(h0: u64, len0: u64, cp: u32) -> (u64, u64) {
+    let h: u64 = h0
+    if cp <= 0x7fu32 {
+        h = (h ^ cp.to_u64()) * FNV_PRIME
+        (h, len0 + 1u64)
+    } else if cp <= 0x7ffu32 {
+        let b0: u64 = (0xc0u32 | (cp >> 6u32)).to_u64()
+        let b1: u64 = (0x80u32 | (cp & 0x3fu32)).to_u64()
+        h = (h ^ b0) * FNV_PRIME
+        h = (h ^ b1) * FNV_PRIME
+        (h, len0 + 2u64)
+    } else if cp <= 0xffffu32 {
+        let b0: u64 = (0xe0u32 | (cp >> 12u32)).to_u64()
+        let b1: u64 = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u64()
+        let b2: u64 = (0x80u32 | (cp & 0x3fu32)).to_u64()
+        h = (h ^ b0) * FNV_PRIME
+        h = (h ^ b1) * FNV_PRIME
+        h = (h ^ b2) * FNV_PRIME
+        (h, len0 + 3u64)
+    } else {
+        let b0: u64 = (0xf0u32 | (cp >> 18u32)).to_u64()
+        let b1: u64 = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u64()
+        let b2: u64 = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u64()
+        let b3: u64 = (0x80u32 | (cp & 0x3fu32)).to_u64()
+        h = (h ^ b0) * FNV_PRIME
+        h = (h ^ b1) * FNV_PRIME
+        h = (h ^ b2) * FNV_PRIME
+        h = (h ^ b3) * FNV_PRIME
+        (h, len0 + 4u64)
+    }
+}
+
+/// Zero-allocation exact equality between `data[start..end]` and string literal `lit`.
+@inline(always)
+pub fn bytes_eq_str(data: [u8], start: u64, end: u64, lit: str) -> bool {
+    let lb: [u8] = lit
+    let n: u64 = lb.len()
+    if end < start || end - start != n || end > data.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if data[start + i] != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Zero-allocation exact equality between a byte slice and a string literal.
+@inline(always)
+pub fn slice_eq_str(b: [u8], lit: str) -> bool {
+    let lb: [u8] = lit
+    let n: u64 = lb.len()
+    if b.len() != n {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if b[i] != lb[i] {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}

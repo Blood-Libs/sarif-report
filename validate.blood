@@ -1,0 +1,794 @@
+/// OASIS SARIF v2.1.0 semantic validation (`validate_sarif`), severity and per-rule
+/// aggregation (`summarize_by_level`, `summarize_by_rule`), severity filtering
+/// (`filter_min_level`), fingerprint-based baseline diffing (`diff_baseline`), and
+/// canonical DOM FNV-1a 64-bit digesting (`digest_log`).
+namespace sarif_report
+
+// ---------------------------------------------------------------------------
+// Semantic Validation
+// ---------------------------------------------------------------------------
+
+/// Classification of semantic violations detected by `validate_sarif`.
+@derive(Copy, Eq, Show)
+pub enum ValidationIssueKind {
+    UnsupportedVersion,
+    EmptyDriverName,
+    EmptyRuleId,
+    DuplicateRuleId,
+    RuleIndexOutOfBounds,
+    RuleIdIndexMismatch,
+    InvalidRegionLine,
+    InvalidRegionColumn,
+    InvalidRegionRange,
+    InvalidByteRange,
+    InvalidRank,
+    EmptyMessage,
+    EmptyFixChanges,
+    EmptyReplacements,
+    ArtifactIndexOutOfBounds,
+}
+
+/// Structured semantic validation finding referencing a run and optional result index.
+@derive(Eq, Show)
+pub struct ValidationIssue {
+    pub kind: ValidationIssueKind,
+    pub run_index: u64,
+    pub result_index: Option<u64>,
+    pub detail: str,
+}
+
+priv fn validate_region(reg: Region, run_idx: u64, res_idx: u64, mut issues: Vec<ValidationIssue>) {
+    if reg.start_line is .Some(sl) {
+        if sl < 1i64 {
+            issues.push(ValidationIssue {
+                kind: .InvalidRegionLine,
+                run_index: run_idx,
+                result_index: .Some(res_idx),
+                detail: "startLine must be >= 1",
+            })
+        }
+    }
+    if reg.end_line is .Some(el) {
+        if el < 1i64 {
+            issues.push(ValidationIssue {
+                kind: .InvalidRegionLine,
+                run_index: run_idx,
+                result_index: .Some(res_idx),
+                detail: "endLine must be >= 1",
+            })
+        }
+    }
+    if reg.start_column is .Some(sc) {
+        if sc < 1i64 {
+            issues.push(ValidationIssue {
+                kind: .InvalidRegionColumn,
+                run_index: run_idx,
+                result_index: .Some(res_idx),
+                detail: "startColumn must be >= 1",
+            })
+        }
+    }
+    if reg.end_column is .Some(ec) {
+        if ec < 1i64 {
+            issues.push(ValidationIssue {
+                kind: .InvalidRegionColumn,
+                run_index: run_idx,
+                result_index: .Some(res_idx),
+                detail: "endColumn must be >= 1",
+            })
+        }
+    }
+    if reg.start_line is .Some(sl) {
+        if reg.end_line is .Some(el) {
+            if el < sl {
+                issues.push(ValidationIssue {
+                    kind: .InvalidRegionRange,
+                    run_index: run_idx,
+                    result_index: .Some(res_idx),
+                    detail: "endLine must be >= startLine",
+                })
+            } else if el == sl {
+                if reg.start_column is .Some(sc) {
+                    if reg.end_column is .Some(ec) {
+                        if ec < sc {
+                            issues.push(ValidationIssue {
+                                kind: .InvalidRegionRange,
+                                run_index: run_idx,
+                                result_index: .Some(res_idx),
+                                detail: "endColumn must be >= startColumn on the same line",
+                            })
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if reg.byte_offset is .Some(bo) {
+        if bo < 0i64 {
+            issues.push(ValidationIssue {
+                kind: .InvalidByteRange,
+                run_index: run_idx,
+                result_index: .Some(res_idx),
+                detail: "byteOffset must be >= 0",
+            })
+        }
+    }
+    if reg.byte_length is .Some(bl) {
+        if bl < 0i64 {
+            issues.push(ValidationIssue {
+                kind: .InvalidByteRange,
+                run_index: run_idx,
+                result_index: .Some(res_idx),
+                detail: "byteLength must be >= 0",
+            })
+        }
+    }
+    if reg.char_offset is .Some(co) {
+        if co < 0i64 {
+            issues.push(ValidationIssue {
+                kind: .InvalidByteRange,
+                run_index: run_idx,
+                result_index: .Some(res_idx),
+                detail: "charOffset must be >= 0",
+            })
+        }
+    }
+    if reg.char_length is .Some(cl) {
+        if cl < 0i64 {
+            issues.push(ValidationIssue {
+                kind: .InvalidByteRange,
+                run_index: run_idx,
+                result_index: .Some(res_idx),
+                detail: "charLength must be >= 0",
+            })
+        }
+    }
+}
+
+priv fn validate_location(loc: Location, artifacts_len: u64, run_idx: u64, res_idx: u64, mut issues: Vec<ValidationIssue>) {
+    if loc.physical_location is .Some(pl) {
+        if pl.artifact_location is .Some(al) {
+            if al.index is .Some(aidx) {
+                if aidx < -1i64 || (aidx >= 0i64 && aidx.to_u64() >= artifacts_len) {
+                    issues.push(ValidationIssue {
+                        kind: .ArtifactIndexOutOfBounds,
+                        run_index: run_idx,
+                        result_index: .Some(res_idx),
+                        detail: "artifactLocation.index out of bounds for run.artifacts",
+                    })
+                }
+            }
+        }
+        if pl.r#region is .Some(reg) {
+            validate_region(reg, run_idx, res_idx, mut issues)
+        }
+        if pl.context_region is .Some(creg) {
+            validate_region(creg, run_idx, res_idx, mut issues)
+        }
+    }
+}
+
+/// Validate a parsed `SarifLog` against OASIS SARIF v2.1.0 semantic invariants.
+pub fn validate_sarif(log: SarifLog) -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = []
+    if log.version != SARIF_VERSION_2_1_0 {
+        issues.push(ValidationIssue {
+            kind: .UnsupportedVersion,
+            run_index: 0u64,
+            result_index: .None,
+            detail: "version must be 2.1.0",
+        })
+    }
+
+    let r_i: u64 = 0u64
+    let r_n: u64 = log.runs.len()
+    while r_i < r_n {
+        let run: view Run = log.runs[r_i]
+        if run.tool.driver.name.is_empty() {
+            issues.push(ValidationIssue {
+                kind: .EmptyDriverName,
+                run_index: r_i,
+                result_index: .None,
+                detail: "tool.driver.name must not be empty",
+            })
+        }
+
+        // Validate driver rules and detect duplicate rule IDs.
+        let seen_rules: std.BTreeSet<str> = std.BTreeSet.new()
+        let rules_len: u64 = run.tool.driver.rules.len()
+        let rule_i: u64 = 0u64
+        while rule_i < rules_len {
+            let rid: str = run.tool.driver.rules[rule_i].id.clone()
+            if rid.is_empty() {
+                issues.push(ValidationIssue {
+                    kind: .EmptyRuleId,
+                    run_index: r_i,
+                    result_index: .None,
+                    detail: "reportingDescriptor.id must not be empty",
+                })
+            } else if !seen_rules.insert(move rid) {
+                issues.push(ValidationIssue {
+                    kind: .DuplicateRuleId,
+                    run_index: r_i,
+                    result_index: .None,
+                    detail: "duplicate reportingDescriptor.id in tool.driver.rules",
+                })
+            }
+            rule_i += 1u64
+        }
+
+        let artifacts_len: u64 = run.artifacts.len()
+        let res_i: u64 = 0u64
+        let res_n: u64 = run.results.len()
+        while res_i < res_n {
+            let res: view Result = run.results[res_i]
+
+            if res.message.text.is_none() && res.message.markdown.is_none() && res.message.id.is_none() {
+                issues.push(ValidationIssue {
+                    kind: .EmptyMessage,
+                    run_index: r_i,
+                    result_index: .Some(res_i),
+                    detail: "result.message must specify text, markdown, or id",
+                })
+            }
+
+            if res.rule_index is .Some(ridx) {
+                if ridx < -1i64 || (ridx >= 0i64 && ridx.to_u64() >= rules_len) {
+                    issues.push(ValidationIssue {
+                        kind: .RuleIndexOutOfBounds,
+                        run_index: r_i,
+                        result_index: .Some(res_i),
+                        detail: "result.ruleIndex out of bounds for tool.driver.rules",
+                    })
+                } else if ridx >= 0i64 {
+                    if res.rule_id is .Some(rid) {
+                        if run.tool.driver.rules[ridx.to_u64()].id != rid {
+                            issues.push(ValidationIssue {
+                                kind: .RuleIdIndexMismatch,
+                                run_index: r_i,
+                                result_index: .Some(res_i),
+                                detail: "result.ruleId does not match tool.driver.rules[ruleIndex].id",
+                            })
+                        }
+                    }
+                }
+            }
+
+            if res.rank is .Some(rk) {
+                if rk != rk || rk < -1.0 || rk > 100.0 {
+                    issues.push(ValidationIssue {
+                        kind: .InvalidRank,
+                        run_index: r_i,
+                        result_index: .Some(res_i),
+                        detail: "result.rank must be in [-1.0, 100.0]",
+                    })
+                }
+            }
+
+            let li: u64 = 0u64
+            let ln: u64 = res.locations.len()
+            while li < ln {
+                validate_location(res.locations[li], artifacts_len, r_i, res_i, mut issues)
+                li += 1u64
+            }
+            let rli: u64 = 0u64
+            let rln: u64 = res.related_locations.len()
+            while rli < rln {
+                validate_location(res.related_locations[rli], artifacts_len, r_i, res_i, mut issues)
+                rli += 1u64
+            }
+
+            let fi: u64 = 0u64
+            let fn_len: u64 = res.fixes.len()
+            while fi < fn_len {
+                let fx: view Fix = res.fixes[fi]
+                if fx.artifact_changes.is_empty() {
+                    issues.push(ValidationIssue {
+                        kind: .EmptyFixChanges,
+                        run_index: r_i,
+                        result_index: .Some(res_i),
+                        detail: "fix.artifactChanges must contain at least one change",
+                    })
+                }
+                let aci: u64 = 0u64
+                let acn: u64 = fx.artifact_changes.len()
+                while aci < acn {
+                    let ac: view ArtifactChange = fx.artifact_changes[aci]
+                    if ac.replacements.is_empty() {
+                        issues.push(ValidationIssue {
+                            kind: .EmptyReplacements,
+                            run_index: r_i,
+                            result_index: .Some(res_i),
+                            detail: "artifactChange.replacements must contain at least one replacement",
+                        })
+                    }
+                    let rpi: u64 = 0u64
+                    let rpn: u64 = ac.replacements.len()
+                    while rpi < rpn {
+                        validate_region(ac.replacements[rpi].deleted_region, r_i, res_i, mut issues)
+                        rpi += 1u64
+                    }
+                    aci += 1u64
+                }
+                fi += 1u64
+            }
+
+            res_i += 1u64
+        }
+        r_i += 1u64
+    }
+    issues
+}
+
+// ---------------------------------------------------------------------------
+// Severity & Per-Rule Aggregation + Filtering
+// ---------------------------------------------------------------------------
+
+/// Aggregate result counts broken down by effective OASIS SARIF v2.1.0 severity level.
+@derive(Copy, Eq, Show)
+pub struct LevelSummary {
+    pub error: u64,
+    pub warning: u64,
+    pub note: u64,
+    pub none: u64,
+    pub total: u64,
+}
+
+/// Summarize all results across all runs by effective `Level` (SARIF §3.27.10).
+pub fn summarize_by_level(log: SarifLog) -> LevelSummary {
+    let out: LevelSummary = LevelSummary {
+        error: 0u64,
+        warning: 0u64,
+        note: 0u64,
+        none: 0u64,
+        total: 0u64,
+    }
+    let ri: u64 = 0u64
+    let rn: u64 = log.runs.len()
+    while ri < rn {
+        let run: view Run = log.runs[ri]
+        let i: u64 = 0u64
+        let n: u64 = run.results.len()
+        while i < n {
+            let eff: Level = run.results[i].effective_level(run)
+            match eff {
+                .Error => { out.error += 1u64 },
+                .Warning => { out.warning += 1u64 },
+                .Note => { out.note += 1u64 },
+                .None => { out.none += 1u64 },
+            }
+            out.total += 1u64
+            i += 1u64
+        }
+        ri += 1u64
+    }
+    out
+}
+
+/// Per-rule result count breakdown across a `SarifLog`.
+@derive(Eq, Show)
+pub struct RuleSummary {
+    pub rule_id: str,
+    pub count: u64,
+    pub errors: u64,
+    pub warnings: u64,
+    pub notes: u64,
+    pub none: u64,
+}
+
+/// Summarize results grouped by `rule_id` (falling back to driver rule by `rule_index` or
+/// `"<unknown>"`), returned in deterministic lexicographical `rule_id` order.
+pub fn summarize_by_rule(log: SarifLog) -> Vec<RuleSummary> {
+    let counts: std.BTreeMap<str, (u64, u64, u64, u64)> = std.BTreeMap.new()
+    let ri: u64 = 0u64
+    let rn: u64 = log.runs.len()
+    while ri < rn {
+        let run: view Run = log.runs[ri]
+        let rules_len: u64 = run.tool.driver.rules.len()
+        let i: u64 = 0u64
+        let n: u64 = run.results.len()
+        while i < n {
+            let res: view Result = run.results[i]
+            let rid: str = match res.rule_id {
+                .Some(s) => s.clone(),
+                .None => match res.rule_index {
+                    .Some(idx) => {
+                        if idx >= 0i64 && idx.to_u64() < rules_len {
+                            run.tool.driver.rules[idx.to_u64()].id.clone()
+                        } else {
+                            "<unknown>"
+                        }
+                    },
+                    .None => "<unknown>",
+                },
+            }
+            let cur: (u64, u64, u64, u64) = counts.get_cloned(rid) ?? (0u64, 0u64, 0u64, 0u64)
+            let eff: Level = res.effective_level(run)
+            let next: (u64, u64, u64, u64) = match eff {
+                .Error => (cur.0 + 1u64, cur.1, cur.2, cur.3),
+                .Warning => (cur.0, cur.1 + 1u64, cur.2, cur.3),
+                .Note => (cur.0, cur.1, cur.2 + 1u64, cur.3),
+                .None => (cur.0, cur.1, cur.2, cur.3 + 1u64),
+            }
+            counts.insert(move rid, next)
+            i += 1u64
+        }
+        ri += 1u64
+    }
+
+    let out: Vec<RuleSummary> = []
+    counts.for_each { k, v =>
+        out.push(RuleSummary {
+            rule_id: k.clone(),
+            count: v.0 + v.1 + v.2 + v.3,
+            errors: v.0,
+            warnings: v.1,
+            notes: v.2,
+            none: v.3,
+        })
+    }
+    out
+}
+
+/// Return a filtered copy of `log` containing only results whose effective severity is at
+/// least `min_level` (`None < Note < Warning < Error`).
+pub fn filter_min_level(log: SarifLog, min_level: Level) -> SarifLog {
+    let min_rank: u8 = min_level.severity_rank()
+    let new_runs: Vec<Run> = []
+    let ri: u64 = 0u64
+    let rn: u64 = log.runs.len()
+    while ri < rn {
+        let run: view Run = log.runs[ri]
+        let kept: Vec<Result> = []
+        let i: u64 = 0u64
+        let n: u64 = run.results.len()
+        while i < n {
+            let eff: Level = run.results[i].effective_level(run)
+            if eff.severity_rank() >= min_rank {
+                kept.push(run.results[i].clone())
+            }
+            i += 1u64
+        }
+        new_runs.push(Run {
+            tool: run.tool.clone(),
+            invocations: run.invocations.clone(),
+            artifacts: run.artifacts.clone(),
+            results: kept,
+            automation_details: run.automation_details.clone(),
+            column_kind: run.column_kind,
+            language: run.language.clone(),
+            baseline_guid: run.baseline_guid.clone(),
+        })
+        ri += 1u64
+    }
+    SarifLog {
+        schema: log.schema.clone(),
+        version: log.version.clone(),
+        runs: new_runs,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fingerprint-Based Baseline Diffing
+// ---------------------------------------------------------------------------
+
+/// Result of comparing a `current` SARIF log against a `baseline` SARIF log.
+@derive(Eq, Show)
+pub struct BaselineDiff {
+    /// Findings present in `current` but not in `baseline` (`baseline_state = .Some(.New)`).
+    pub new_results: Vec<Result>,
+    /// Findings present in both `baseline` and `current` (`baseline_state = .Some(.Unchanged)`).
+    pub unchanged_results: Vec<Result>,
+    /// Findings present in `baseline` that disappeared in `current` (`baseline_state = .Some(.Absent)`).
+    pub absent_results: Vec<Result>,
+}
+
+/// Compute a deterministic identity key for a `Result` used by `diff_baseline`:
+/// 1. All `fingerprints` entries in sorted `(k=v)` order when non-empty.
+/// 2. Otherwise all `partial_fingerprints` entries in sorted `(k=v)` order when non-empty.
+/// 3. Otherwise fallback composite of `rule_id`, primary location `uri` + `start_line`, and `message.text`.
+pub fn result_identity_key(res: Result) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !res.fingerprints.is_empty() {
+        buf.push_str("fp:")
+        res.fingerprints.for_each { k, v =>
+            buf.push_str(k)
+            buf.push_byte('=')
+            buf.push_str(v)
+            buf.push_byte(';')
+        }
+        return buf.to_str() ?? ""
+    }
+    if !res.partial_fingerprints.is_empty() {
+        buf.push_str("pfp:")
+        res.partial_fingerprints.for_each { k, v =>
+            buf.push_str(k)
+            buf.push_byte('=')
+            buf.push_str(v)
+            buf.push_byte(';')
+        }
+        return buf.to_str() ?? ""
+    }
+    buf.push_str("loc:")
+    if res.rule_id is .Some(rid) {
+        buf.push_str(rid)
+    }
+    buf.push_byte('|')
+    if !res.locations.is_empty() {
+        if res.locations[0u64].physical_location is .Some(pl) {
+            if pl.artifact_location is .Some(al) {
+                if al.uri is .Some(u) {
+                    buf.push_str(u)
+                }
+            }
+            buf.push_byte(':')
+            if pl.r#region is .Some(reg) {
+                if reg.start_line is .Some(sl) {
+                    buf.push_i64(sl)
+                }
+            }
+        }
+    }
+    buf.push_byte('|')
+    if res.message.text is .Some(mt) {
+        buf.push_str(mt)
+    }
+    buf.to_str() ?? ""
+}
+
+/// Compare `current` against `baseline` using fingerprints (or `partialFingerprints` /
+/// location fallback), classifying findings into `new_results`, `unchanged_results`, and
+/// `absent_results`.
+pub fn diff_baseline(baseline: SarifLog, current: SarifLog) -> BaselineDiff {
+    let base_keys: std.BTreeSet<str> = std.BTreeSet.new()
+    let cur_keys: std.BTreeSet<str> = std.BTreeSet.new()
+
+    let bi: u64 = 0u64
+    while bi < baseline.runs.len() {
+        let i: u64 = 0u64
+        while i < baseline.runs[bi].results.len() {
+            let k: str = result_identity_key(baseline.runs[bi].results[i])
+            let _ = base_keys.insert(move k)
+            i += 1u64
+        }
+        bi += 1u64
+    }
+
+    let new_results: Vec<Result> = []
+    let unchanged_results: Vec<Result> = []
+    let ci: u64 = 0u64
+    while ci < current.runs.len() {
+        let i: u64 = 0u64
+        while i < current.runs[ci].results.len() {
+            let res: Result = current.runs[ci].results[i].clone()
+            let k: str = result_identity_key(res)
+            let in_base: bool = base_keys.contains(k)
+            let _ = cur_keys.insert(move k)
+            if in_base {
+                res.baseline_state = .Some(.Unchanged)
+                unchanged_results.push(move res)
+            } else {
+                res.baseline_state = .Some(.New)
+                new_results.push(move res)
+            }
+            i += 1u64
+        }
+        ci += 1u64
+    }
+
+    let absent_results: Vec<Result> = []
+    let bi2: u64 = 0u64
+    while bi2 < baseline.runs.len() {
+        let i: u64 = 0u64
+        while i < baseline.runs[bi2].results.len() {
+            let res: Result = baseline.runs[bi2].results[i].clone()
+            let k: str = result_identity_key(res)
+            if !cur_keys.contains(k) {
+                res.baseline_state = .Some(.Absent)
+                absent_results.push(move res)
+            }
+            i += 1u64
+        }
+        bi2 += 1u64
+    }
+
+    BaselineDiff {
+        new_results: new_results,
+        unchanged_results: unchanged_results,
+        absent_results: absent_results,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical DOM FNV-1a 64-bit Digest (Bit-Identical to `scan_sarif_summary`)
+// ---------------------------------------------------------------------------
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_str_dom(h: u64, opt: Option<str>) -> u64 {
+    match opt {
+        .Some(s) => fnv_mix(fnv_mix(h, 1u64), fnv_hash_str(s)),
+        .None => fnv_mix(h, 0u64),
+    }
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fold_opt_i64_dom(h: u64, opt: Option<i64>) -> u64 {
+    match opt {
+        .Some(v) => fnv_mix(fnv_mix(h, 1u64), v.to_u64()),
+        .None => fnv_mix(h, 0u64),
+    }
+}
+
+@overflow(wrap)
+priv fn fold_fp_map_dom(h0: u64, m: std.BTreeMap<str, str>) -> u64 {
+    let cnt: u64 = 0u64
+    let sum: u64 = 0u64
+    let x: u64 = 0u64
+    m.for_each { k, v =>
+        let eh: u64 = fnv_mix(fnv_mix(fnv_mix(FNV_OFFSET, DIGEST_TAG_FP), fnv_hash_str(k)), fnv_hash_str(v))
+        eh = fnv_mix(eh, eh >> 32u64)
+        sum = sum + eh
+        x = x ^ eh
+        cnt += 1u64
+    }
+    fnv_mix(fnv_mix(fnv_mix(h0, cnt), sum), x)
+}
+
+/// Compute the canonical key-order-invariant FNV-1a 64-bit digest of a `SarifLog`.
+/// Guaranteed bit-for-bit identical to `scan_sarif_summary(bytes)?.digest`.
+@overflow(wrap)
+pub fn digest_log(log: SarifLog) -> u64 {
+    let runs_hash: u64 = FNV_OFFSET
+    let runs_count: u64 = log.runs.len()
+    let ri: u64 = 0u64
+    while ri < runs_count {
+        let run: view Run = log.runs[ri]
+
+        let rules_hash: u64 = FNV_OFFSET
+        let rules_count: u64 = run.tool.driver.rules.len()
+        let rule_i: u64 = 0u64
+        while rule_i < rules_count {
+            let rule: view ReportingDescriptor = run.tool.driver.rules[rule_i]
+            let hr: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_RULE)
+            hr = fnv_mix(hr, fnv_hash_str(rule.id))
+            hr = fold_opt_str_dom(hr, rule.name)
+            let sdesc: Option<str> = match rule.short_description {
+                .Some(d) => .Some(d.text.clone()),
+                .None => .None,
+            }
+            hr = fold_opt_str_dom(hr, sdesc)
+            hr = fold_opt_str_dom(hr, rule.help_uri)
+            let tags_hash: u64 = FNV_OFFSET
+            let tags_count: u64 = rule.tags.len()
+            let ti: u64 = 0u64
+            while ti < tags_count {
+                tags_hash = fnv_mix(tags_hash, fnv_hash_str(rule.tags[ti]))
+                ti += 1u64
+            }
+            hr = fnv_mix(fnv_mix(hr, tags_count), tags_hash)
+            rules_hash = fnv_mix(rules_hash, hr)
+            rule_i += 1u64
+        }
+
+        let results_hash: u64 = FNV_OFFSET
+        let results_count: u64 = run.results.len()
+        let res_i: u64 = 0u64
+        while res_i < results_count {
+            let res: view Result = run.results[res_i]
+
+            let locs_hash: u64 = FNV_OFFSET
+            let locs_count: u64 = res.locations.len()
+            let li: u64 = 0u64
+            while li < locs_count {
+                let loc: view Location = res.locations[li]
+                let uri: Option<str> = .None
+                let sl: Option<i64> = .None
+                let sc: Option<i64> = .None
+                let el: Option<i64> = .None
+                let ec: Option<i64> = .None
+                let snip: Option<str> = .None
+                if loc.physical_location is .Some(pl) {
+                    if pl.artifact_location is .Some(al) {
+                        uri = al.uri.clone()
+                    }
+                    if pl.r#region is .Some(reg) {
+                        sl = reg.start_line
+                        sc = reg.start_column
+                        el = reg.end_line
+                        ec = reg.end_column
+                        if reg.snippet is .Some(sn) {
+                            snip = sn.text.clone()
+                        }
+                    }
+                }
+                let hl: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_LOC)
+                hl = fold_opt_str_dom(hl, uri)
+                hl = fold_opt_i64_dom(hl, sl)
+                hl = fold_opt_i64_dom(hl, sc)
+                hl = fold_opt_i64_dom(hl, el)
+                hl = fold_opt_i64_dom(hl, ec)
+                hl = fold_opt_str_dom(hl, snip)
+                locs_hash = fnv_mix(locs_hash, hl)
+                li += 1u64
+            }
+
+            let fixes_hash: u64 = FNV_OFFSET
+            let fixes_count: u64 = res.fixes.len()
+            let fi: u64 = 0u64
+            while fi < fixes_count {
+                let fx: view Fix = res.fixes[fi]
+                let fdesc: Option<str> = match fx.description {
+                    .Some(m) => m.text.clone(),
+                    .None => .None,
+                }
+                let ch_hash: u64 = FNV_OFFSET
+                let ch_count: u64 = fx.artifact_changes.len()
+                let aci: u64 = 0u64
+                while aci < ch_count {
+                    let ac: view ArtifactChange = fx.artifact_changes[aci]
+                    let rep_hash: u64 = FNV_OFFSET
+                    let rep_count: u64 = ac.replacements.len()
+                    let rpi: u64 = 0u64
+                    while rpi < rep_count {
+                        let rep: view Replacement = ac.replacements[rpi]
+                        let ins_t: Option<str> = match rep.inserted_content {
+                            .Some(ic) => ic.text.clone(),
+                            .None => .None,
+                        }
+                        let hrep: u64 = fold_opt_i64_dom(FNV_OFFSET, rep.deleted_region.start_line)
+                        hrep = fold_opt_i64_dom(hrep, rep.deleted_region.start_column)
+                        hrep = fold_opt_i64_dom(hrep, rep.deleted_region.end_line)
+                        hrep = fold_opt_i64_dom(hrep, rep.deleted_region.end_column)
+                        hrep = fold_opt_str_dom(hrep, ins_t)
+                        rep_hash = fnv_mix(rep_hash, hrep)
+                        rpi += 1u64
+                    }
+                    let hac: u64 = fold_opt_str_dom(FNV_OFFSET, ac.artifact_location.uri)
+                    hac = fnv_mix(fnv_mix(hac, rep_count), rep_hash)
+                    ch_hash = fnv_mix(ch_hash, hac)
+                    aci += 1u64
+                }
+                let hf: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_FIX)
+                hf = fold_opt_str_dom(hf, fdesc)
+                hf = fnv_mix(fnv_mix(hf, ch_count), ch_hash)
+                fixes_hash = fnv_mix(fixes_hash, hf)
+                fi += 1u64
+            }
+
+            let lv_code: u64 = match res.level {
+                .Some(lv) => lv.digest_code(),
+                .None => 0u64,
+            }
+            let kd_code: u64 = match res.kind {
+                .Some(k) => k.digest_code(),
+                .None => 0u64,
+            }
+            let hres: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_RESULT)
+            hres = fold_opt_str_dom(hres, res.rule_id)
+            hres = fold_opt_i64_dom(hres, res.rule_index)
+            hres = fnv_mix(hres, lv_code)
+            hres = fnv_mix(hres, kd_code)
+            hres = fold_opt_str_dom(hres, res.message.text)
+            hres = fnv_mix(fnv_mix(hres, locs_count), locs_hash)
+            hres = fnv_mix(fnv_mix(hres, fixes_count), fixes_hash)
+            hres = fold_fp_map_dom(hres, res.partial_fingerprints)
+            hres = fold_fp_map_dom(hres, res.fingerprints)
+            results_hash = fnv_mix(results_hash, hres)
+            res_i += 1u64
+        }
+
+        let hrun: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_RUN)
+        hrun = fnv_mix(hrun, fnv_hash_str(run.tool.driver.name))
+        hrun = fold_opt_str_dom(hrun, run.tool.driver.version)
+        hrun = fnv_mix(fnv_mix(hrun, rules_count), rules_hash)
+        hrun = fnv_mix(fnv_mix(hrun, results_count), results_hash)
+        runs_hash = fnv_mix(runs_hash, hrun)
+        ri += 1u64
+    }
+
+    let h: u64 = fnv_mix(FNV_OFFSET, DIGEST_TAG_LOG)
+    h = fnv_mix(h, fnv_hash_str(log.version))
+    fnv_mix(fnv_mix(h, runs_count), runs_hash)
+}

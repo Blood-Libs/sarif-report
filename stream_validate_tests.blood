@@ -1,0 +1,539 @@
+/// Zero-allocation streaming scanner proofs (`@budget(max_heap_allocs: 0)`), semantic
+/// validator, severity/rule aggregators, severity filtering, and baseline diff tests.
+namespace sarif_report
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan(data: [u8]) -> SarifSummary fails { SarifError } {
+    scan_sarif_summary(data)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_scan_with_limits(data: [u8], limits: SarifLimits) -> SarifSummary fails { SarifError } {
+    let stream: SarifStream = SarifStream.with_limits(limits)
+    stream.scan(data)?
+}
+
+test "zero_alloc_stream_scanner_full_sarif_and_digest_parity" {
+    let raw: str = r#"{
+  "$schema": "https://docs.oasis-open.org/sarif/sarif/v2.1.0/errata01/os/schemas/sarif-schema-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "DeepScan",
+          "version": "4.2.0",
+          "rules": [
+            {
+              "id": "DS001",
+              "name": "BufferBounds",
+              "shortDescription": { "text": "Out-of-bounds read" },
+              "helpUri": "https://example.org/rules/DS001",
+              "defaultConfiguration": { "level": "error" },
+              "properties": { "tags": ["memory", "CWE-125"] }
+            },
+            {
+              "id": "DS002",
+              "name": "UnusedVar",
+              "shortDescription": { "text": "Variable never read" },
+              "properties": { "tags": ["maintainability"] }
+            }
+          ]
+        }
+      },
+      "invocations": [{ "executionSuccessful": true, "exitCode": 0 }],
+      "artifacts": [{ "location": { "uri": "src/parser.rs" } }],
+      "results": [
+        {
+          "ruleId": "DS001",
+          "ruleIndex": 0,
+          "level": "error",
+          "kind": "fail",
+          "message": { "text": "Index exceeds slice length (\u00e9 \uD83D\uDE80)" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "src/parser.rs" },
+                "region": {
+                  "startLine": 100,
+                  "startColumn": 12,
+                  "endLine": 100,
+                  "endColumn": 26,
+                  "snippet": { "text": "let b = buf[idx + 1];" }
+                }
+              }
+            }
+          ],
+          "partialFingerprints": { "primaryLocationLineHash": "a1b2c3d4", "symbol": "parse_hdr" },
+          "fingerprints": { "v1": "ff001122" },
+          "fixes": [
+            {
+              "description": { "text": "Use checked .get()" },
+              "artifactChanges": [
+                {
+                  "artifactLocation": { "uri": "src/parser.rs" },
+                  "replacements": [
+                    {
+                      "deletedRegion": { "startLine": 100, "startColumn": 12, "endLine": 100, "endColumn": 26 },
+                      "insertedContent": { "text": "buf.get(idx + 1)" }
+                    }
+                  ]
+                }
+              ]
+            }
+          ],
+          "suppressions": [{ "kind": "external", "status": "accepted" }],
+          "properties": { "extra": [1, 2, { "nested": true }] }
+        },
+        {
+          "ruleId": "DS002",
+          "ruleIndex": 1,
+          "level": "warning",
+          "message": { "text": "Unused local 'tmp'" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "src/util.rs" },
+                "region": { "startLine": 18, "startColumn": 5, "endLine": 18, "endColumn": 8 }
+              }
+            }
+          ]
+        },
+        {
+          "ruleId": "DS002",
+          "ruleIndex": 1,
+          "level": "note",
+          "message": { "text": "Consider prefixing with underscore" }
+        },
+        {
+          "ruleId": "DS001",
+          "ruleIndex": 0,
+          "kind": "pass",
+          "message": { "text": "Verified safe" }
+        }
+      ]
+    },
+    {
+      "tool": { "driver": { "name": "StyleLint", "version": "1.0.0", "rules": [{ "id": "SL01" }] } },
+      "results": [
+        { "ruleId": "SL01", "ruleIndex": 0, "message": { "text": "Default warning level" } }
+      ]
+    }
+  ]
+}"#
+
+    let bytes: [u8] = raw
+    // Proven under @budget(max_heap_allocs: 0)!
+    let summary: SarifSummary = zero_alloc_scan(bytes)?
+    assert summary.runs == 2u64
+    assert summary.rules == 3u64
+    assert summary.results == 5u64
+    assert summary.errors == 1u64
+    assert summary.warnings == 2u64
+    assert summary.notes == 1u64
+    assert summary.none_level == 1u64
+    assert summary.locations == 2u64
+    assert summary.fixes == 1u64
+    assert summary.fingerprints == 3u64
+    assert summary.suppressions == 1u64
+    assert summary.invocations == 1u64
+    assert summary.artifacts == 1u64
+
+    let dom: SarifLog = parse_bytes(bytes)?
+    assert summary.digest == digest_log(dom)
+}
+
+test "zero_alloc_stream_scanner_rejects_malformed_with_zero_allocs" {
+    let bad: [u8] = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"X"}},"results":[{"message":{"text":"ok"},"level":"invalid"}]}]}"#
+    let res: std.Result<SarifSummary, SarifError> = try zero_alloc_scan_with_limits(bad, SarifLimits.default())
+    assert res is .Err(SarifError.InvalidEnumValue { .. })
+}
+
+test "validate_sarif_detects_version_driver_and_rule_issues" {
+    let log: SarifLog = SarifLog {
+        schema: .None,
+        version: "2.0.0",
+        runs: [
+            Run {
+                tool: Tool.new(ToolComponent {
+                    name: "",
+                    rules: [
+                        ReportingDescriptor.new(""),
+                        ReportingDescriptor.new("R1"),
+                        ReportingDescriptor.new("R1"),
+                    ],
+                }),
+                results: [
+                    Result {
+                        rule_id: .Some("R1"),
+                        rule_index: .Some(99i64),
+                        message: Message.from_text("bad idx"),
+                    },
+                    Result {
+                        rule_id: .Some("OTHER"),
+                        rule_index: .Some(1i64),
+                        message: Message.from_text("mismatch"),
+                    },
+                ],
+            },
+        ],
+    }
+    let issues: Vec<ValidationIssue> = validate_sarif(log)
+    let has_ver: bool = false
+    let has_drv: bool = false
+    let has_empty_id: bool = false
+    let has_dup_id: bool = false
+    let has_oob: bool = false
+    let has_mismatch: bool = false
+    for iss in issues {
+        if iss.kind == .UnsupportedVersion { has_ver = true }
+        if iss.kind == .EmptyDriverName { has_drv = true }
+        if iss.kind == .EmptyRuleId { has_empty_id = true }
+        if iss.kind == .DuplicateRuleId { has_dup_id = true }
+        if iss.kind == .RuleIndexOutOfBounds { has_oob = true }
+        if iss.kind == .RuleIdIndexMismatch { has_mismatch = true }
+    }
+    assert has_ver && has_drv && has_empty_id && has_dup_id && has_oob && has_mismatch
+}
+
+test "validate_sarif_detects_region_rank_message_fix_and_artifact_issues" {
+    let bad_reg: Region = Region {
+        start_line: .Some(0i64),
+        start_column: .Some(0i64),
+        end_line: .Some(5i64),
+        end_column: .Some(2i64),
+        byte_offset: .Some(-1i64),
+        byte_length: .Some(-5i64),
+    }
+    let inverted_reg: Region = Region.lines(10i64, 8i64, 10i64, 3i64)
+    let inverted_lines: Region = Region.lines(20i64, 1i64, 15i64, 1i64)
+
+    let run: Run = Run.new("ValidatorTest")
+    let r0: Result = Result {
+        message: Message.empty(),
+        rank: .Some(150.0),
+        locations: [
+            Location {
+                physical_location: .Some(PhysicalLocation {
+                    artifact_location: .Some(ArtifactLocation { uri: .Some("a.rs"), index: .Some(3i64) }),
+                    r#region: .Some(move bad_reg),
+                }),
+            },
+            Location.physical("b.rs", move inverted_reg),
+            Location.physical("c.rs", move inverted_lines),
+        ],
+        fixes: [
+            Fix { description: .None, artifact_changes: [] },
+            Fix {
+                description: .None,
+                artifact_changes: [
+                    ArtifactChange { artifact_location: ArtifactLocation.from_uri("a.rs"), replacements: [] },
+                ],
+            },
+        ],
+    }
+    run.results.push(move r0)
+    let log: SarifLog = SarifLog { schema: .None, version: "2.1.0", runs: [move run] }
+
+    let issues: Vec<ValidationIssue> = validate_sarif(log)
+    let has_line: bool = false
+    let has_col: bool = false
+    let has_range: bool = false
+    let has_byte: bool = false
+    let has_rank: bool = false
+    let has_msg: bool = false
+    let has_fx: bool = false
+    let has_rep: bool = false
+    let has_art: bool = false
+    for iss in issues {
+        if iss.kind == .InvalidRegionLine { has_line = true }
+        if iss.kind == .InvalidRegionColumn { has_col = true }
+        if iss.kind == .InvalidRegionRange { has_range = true }
+        if iss.kind == .InvalidByteRange { has_byte = true }
+        if iss.kind == .InvalidRank { has_rank = true }
+        if iss.kind == .EmptyMessage { has_msg = true }
+        if iss.kind == .EmptyFixChanges { has_fx = true }
+        if iss.kind == .EmptyReplacements { has_rep = true }
+        if iss.kind == .ArtifactIndexOutOfBounds { has_art = true }
+    }
+    assert has_line && has_col && has_range && has_byte && has_rank && has_msg && has_fx && has_rep && has_art
+}
+
+test "summarize_by_level_honors_sarif_effective_level_resolution" {
+    let raw: str = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "LevelResolver",
+          "rules": [
+            { "id": "ERR_DEFAULT", "defaultConfiguration": { "level": "error" } },
+            { "id": "NOTE_DEFAULT", "defaultConfiguration": { "level": "note" } },
+            { "id": "NO_DEFAULT" }
+          ]
+        }
+      },
+      "results": [
+        { "ruleId": "ERR_DEFAULT", "ruleIndex": 0, "message": { "text": "inherits error" } },
+        { "ruleId": "NOTE_DEFAULT", "message": { "text": "inherits note via ruleId" } },
+        { "ruleId": "NO_DEFAULT", "ruleIndex": 2, "message": { "text": "defaults to warning" } },
+        { "ruleId": "ERR_DEFAULT", "ruleIndex": 0, "level": "warning", "message": { "text": "explicit override" } },
+        { "ruleId": "ERR_DEFAULT", "ruleIndex": 0, "kind": "pass", "message": { "text": "non-fail => none" } },
+        { "ruleId": "NO_DEFAULT", "level": "none", "message": { "text": "explicit none" } }
+      ]
+    }
+  ]
+}"#
+    let log: SarifLog = parse(raw)?
+    let sum: LevelSummary = summarize_by_level(log)
+    assert sum.total == 6u64
+    assert sum.error == 1u64
+    assert sum.warning == 2u64
+    assert sum.note == 1u64
+    assert sum.none == 2u64
+}
+
+test "summarize_by_rule_sorted_and_rule_index_fallback" {
+    let raw: str = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "RuleAgg",
+          "rules": [{ "id": "B002" }, { "id": "A001" }]
+        }
+      },
+      "results": [
+        { "ruleId": "B002", "level": "error", "message": { "text": "1" } },
+        { "ruleIndex": 1, "level": "warning", "message": { "text": "2" } },
+        { "ruleId": "B002", "level": "note", "message": { "text": "3" } },
+        { "level": "warning", "message": { "text": "4" } }
+      ]
+    }
+  ]
+}"#
+    let log: SarifLog = parse(raw)?
+    let rules: Vec<RuleSummary> = summarize_by_rule(log)
+    assert rules.len() == 3u64
+    // Sorted lexicographically: "<unknown>", "A001", "B002"
+    assert rules[0u64].rule_id == "<unknown>" && rules[0u64].count == 1u64 && rules[0u64].warnings == 1u64
+    assert rules[1u64].rule_id == "A001" && rules[1u64].count == 1u64 && rules[1u64].warnings == 1u64
+    assert rules[2u64].rule_id == "B002" && rules[2u64].count == 2u64 && rules[2u64].errors == 1u64 && rules[2u64].notes == 1u64
+}
+
+test "filter_min_level_preserves_metadata_and_filters_by_effective_severity" {
+    let raw: str = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": { "driver": { "name": "Gate", "version": "1.0" } },
+      "results": [
+        { "ruleId": "E1", "level": "error", "message": { "text": "err" } },
+        { "ruleId": "W1", "level": "warning", "message": { "text": "warn" } },
+        { "ruleId": "N1", "level": "note", "message": { "text": "note" } },
+        { "ruleId": "Z1", "level": "none", "message": { "text": "none" } }
+      ]
+    }
+  ]
+}"#
+    let log: SarifLog = parse(raw)?
+    let errs: SarifLog = filter_min_level(log, .Error)
+    assert errs.total_results() == 1u64
+    assert errs.runs[0u64].tool.driver.name == "Gate"
+    assert errs.runs[0u64].results[0u64].rule_id == .Some("E1")
+
+    let warn_up: SarifLog = filter_min_level(log, .Warning)
+    assert warn_up.total_results() == 2u64
+
+    let note_up: SarifLog = filter_min_level(log, .Note)
+    assert note_up.total_results() == 3u64
+
+    let all: SarifLog = filter_min_level(log, .None)
+    assert all.total_results() == 4u64
+}
+
+test "diff_baseline_by_fingerprints_partial_fingerprints_and_location_fallback" {
+    let base_json: str = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": { "driver": { "name": "SecScan" } },
+      "results": [
+        {
+          "ruleId": "R1",
+          "level": "error",
+          "message": { "text": "Unchanged via fingerprints" },
+          "fingerprints": { "v1": "fp-keep" }
+        },
+        {
+          "ruleId": "R2",
+          "level": "warning",
+          "message": { "text": "Fixed via partialFingerprints" },
+          "partialFingerprints": { "lineHash": "pfp-fixed" }
+        },
+        {
+          "ruleId": "R3",
+          "level": "note",
+          "message": { "text": "Fallback unchanged" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "src/lib.rs" }, "region": { "startLine": 7 } } }]
+        }
+      ]
+    }
+  ]
+}"#
+    let cur_json: str = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": { "driver": { "name": "SecScan" } },
+      "results": [
+        {
+          "ruleId": "R1",
+          "level": "error",
+          "message": { "text": "Unchanged via fingerprints (line shifted)" },
+          "fingerprints": { "v1": "fp-keep" }
+        },
+        {
+          "ruleId": "R3",
+          "level": "note",
+          "message": { "text": "Fallback unchanged" },
+          "locations": [{ "physicalLocation": { "artifactLocation": { "uri": "src/lib.rs" }, "region": { "startLine": 7 } } }]
+        },
+        {
+          "ruleId": "R4",
+          "level": "error",
+          "message": { "text": "Brand new issue" },
+          "partialFingerprints": { "lineHash": "pfp-brand-new" }
+        }
+      ]
+    }
+  ]
+}"#
+    let base: SarifLog = parse(base_json)?
+    let cur: SarifLog = parse(cur_json)?
+    let diff: BaselineDiff = diff_baseline(base, cur)
+
+    assert diff.new_results.len() == 1u64
+    assert diff.new_results[0u64].rule_id == .Some("R4")
+    assert diff.new_results[0u64].baseline_state == .Some(.New)
+
+    assert diff.unchanged_results.len() == 2u64
+    assert diff.unchanged_results[0u64].baseline_state == .Some(.Unchanged)
+    assert diff.unchanged_results[1u64].baseline_state == .Some(.Unchanged)
+
+    assert diff.absent_results.len() == 1u64
+    assert diff.absent_results[0u64].rule_id == .Some("R2")
+    assert diff.absent_results[0u64].baseline_state == .Some(.Absent)
+}
+
+test "stream_scanner_empty_runs_and_empty_results_arrays" {
+    let raw: [u8] = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"EmptyTool","rules":[]}},"invocations":[],"artifacts":[],"results":[]}]}"#
+    let sm: SarifSummary = zero_alloc_scan(raw)?
+    assert sm.runs == 1u64
+    assert sm.rules == 0u64
+    assert sm.results == 0u64
+    let dom: SarifLog = parse_bytes(raw)?
+    assert sm.digest == digest_log(dom)
+}
+
+test "stream_scanner_escaped_unicode_in_fingerprints_and_rules_matches_dom" {
+    let raw: [u8] = r#"{
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "Tool\u0020\uD83D\uDD27",
+          "version": "1.0\u002drc1",
+          "rules": [
+            {
+              "id": "R\u002f1",
+              "name": "Rule\"Name\"",
+              "shortDescription": { "text": "Line1\nLine2\t\u00e9" },
+              "helpUri": "https:\/\/example.org\/r1",
+              "properties": { "tags": ["t\u0031", "t\\2"] }
+            }
+          ]
+        }
+      },
+      "results": [
+        {
+          "ruleId": "R\/1",
+          "ruleIndex": 0,
+          "level": "warning",
+          "kind": "fail",
+          "message": { "text": "Found \"bug\" at \u4e2d\u6587\n" },
+          "locations": [
+            {
+              "physicalLocation": {
+                "artifactLocation": { "uri": "src\/a\\b.rs" },
+                "region": {
+                  "startLine": 3,
+                  "startColumn": 1,
+                  "endLine": 3,
+                  "endColumn": 9,
+                  "snippet": { "text": "let s = \"\\t\";" }
+                }
+              }
+            }
+          ],
+          "partialFingerprints": { "k\u0031": "v\u0031\n", "k2": "v\uD83D\uDE00" }
+        }
+      ]
+    }
+  ]
+}"#
+    let sm: SarifSummary = zero_alloc_scan(raw)?
+    let dom: SarifLog = parse_bytes(raw)?
+    assert sm.digest == digest_log(dom)
+    assert dom.runs[0u64].tool.driver.rules[0u64].help_uri == .Some("https://example.org/r1")
+    assert dom.runs[0u64].results[0u64].partial_fingerprints.get_cloned("k1") == .Some("v1\n")
+}
+
+test "stream_scanner_skips_deeply_nested_unknown_values_within_limit" {
+    let raw: [u8] = r#"{
+  "version": "2.1.0",
+  "extra": {"a":[{"b":{"c":[1,2.5,-3e2,true,false,null,"hi"]}}]},
+  "runs": [
+    {
+      "tool": { "driver": { "name": "Nested", "extraArr": [[[[1]]]] } },
+      "results": [
+        { "message": { "text": "ok" }, "properties": { "m": { "n": { "o": "p" } } } }
+      ]
+    }
+  ]
+}"#
+    let sm: SarifSummary = zero_alloc_scan(raw)?
+    let dom: SarifLog = parse_bytes(raw)?
+    assert sm.results == 1u64
+    assert sm.digest == digest_log(dom)
+}
+
+test "stream_scanner_enforces_limits_zero_alloc" {
+    let raw: [u8] = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"T"}},"results":[{"message":{"text":"1"}},{"message":{"text":"2"}}]}]}"#
+    let lim: SarifLimits = SarifLimits { max_results: 1u64 }
+    let res: std.Result<SarifSummary, SarifError> = try zero_alloc_scan_with_limits(raw, lim)
+    assert res is .Err(SarifError.LimitExceeded { .. })
+}
+
+test "result_effective_level_with_negative_or_oob_rule_index" {
+    let run: Run = Run.new("SafeIdx")
+    let r: Result = Result {
+        rule_id: .None,
+        rule_index: .Some(-1i64),
+        level: .None,
+        kind: .Some(.Fail),
+        message: Message.from_text("fallback"),
+    }
+    assert r.effective_level(run) == .Warning
+    let r2: Result = Result {
+        rule_id: .None,
+        rule_index: .Some(500i64),
+        level: .None,
+        kind: .Some(.Review),
+        message: Message.from_text("review"),
+    }
+    assert r2.effective_level(run) == .None
+}

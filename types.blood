@@ -1,0 +1,675 @@
+/// Complete OASIS SARIF v2.1.0 (Static Analysis Results Interchange Format) data model:
+/// `SarifLog`, `Run`, `Tool`, `ToolComponent`, `ReportingDescriptor`, `Result`,
+/// `Location`, `PhysicalLocation`, `ArtifactLocation`, `Region`, `Message`,
+/// `MultiformatMessageString`, `ArtifactContent`, `Fix`, `ArtifactChange`, `Replacement`,
+/// `Suppression`, `Invocation`, `Artifact`, and `RunAutomationDetails`.
+namespace sarif_report
+
+// ---------------------------------------------------------------------------
+// SARIF v2.1.0 Enumerations
+// ---------------------------------------------------------------------------
+
+/// Severity level of a SARIF result (`§3.27.10`) or rule default configuration (`§3.50.3`).
+@derive(Copy, Eq, Show)
+pub enum Level {
+    /// `"none"` — severity concept does not apply.
+    None,
+    /// `"note"` — informational diagnostic / minor issue.
+    Note,
+    /// `"warning"` — potential problem that does not fail strict gates by itself.
+    Warning,
+    /// `"error"` — serious problem / defect.
+    Error,
+}
+
+/// Numeric code matching canonical severity rank (`None=0, Note=1, Warning=2, Error=3`).
+@inline(always)
+pub fn Level.severity_rank(lv: Level) -> u8 {
+    match lv {
+        .None => 0u8,
+        .Note => 1u8,
+        .Warning => 2u8,
+        .Error => 3u8,
+    }
+}
+
+/// Canonical digest code when present (`None=1, Note=2, Warning=3, Error=4`; absent=0).
+@inline(always)
+pub fn Level.digest_code(lv: Level) -> u64 {
+    match lv {
+        .None => 1u64,
+        .Note => 2u64,
+        .Warning => 3u64,
+        .Error => 4u64,
+    }
+}
+
+/// Canonical SARIF v2.1.0 JSON string spelling for `Level`.
+@inline
+pub fn Level.as_str(lv: Level) -> str {
+    match lv {
+        .None => "none",
+        .Note => "note",
+        .Warning => "warning",
+        .Error => "error",
+    }
+}
+
+/// Parse a `Level` from UTF-8 bytes without allocating.
+@inline
+pub fn Level.from_bytes(b: [u8]) -> Option<Level> {
+    let n: u64 = b.len()
+    if n == 5u64 && slice_eq_str(b, "error") {
+        .Some(.Error)
+    } else if n == 7u64 && slice_eq_str(b, "warning") {
+        .Some(.Warning)
+    } else if n == 4u64 {
+        if slice_eq_str(b, "note") {
+            .Some(.Note)
+        } else if slice_eq_str(b, "none") {
+            .Some(.None)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Evaluation state of a SARIF result (`§3.27.9`).
+@derive(Copy, Eq, Show)
+pub enum ResultKind {
+    /// `"notApplicable"` — rule was not evaluated for this target.
+    NotApplicable,
+    /// `"pass"` — rule passed with no violation.
+    Pass,
+    /// `"fail"` — rule found a violation (SARIF default when absent).
+    Fail,
+    /// `"review"` — requires manual human review.
+    Review,
+    /// `"open"` — rule evaluated, inconclusive outcome.
+    Open,
+    /// `"informational"` — purely informational notice.
+    Informational,
+}
+
+/// Canonical digest code when present (`1..=6`; absent=0).
+@inline(always)
+pub fn ResultKind.digest_code(k: ResultKind) -> u64 {
+    match k {
+        .NotApplicable => 1u64,
+        .Pass => 2u64,
+        .Fail => 3u64,
+        .Review => 4u64,
+        .Open => 5u64,
+        .Informational => 6u64,
+    }
+}
+
+/// Canonical SARIF v2.1.0 JSON string spelling for `ResultKind`.
+@inline
+pub fn ResultKind.as_str(k: ResultKind) -> str {
+    match k {
+        .NotApplicable => "notApplicable",
+        .Pass => "pass",
+        .Fail => "fail",
+        .Review => "review",
+        .Open => "open",
+        .Informational => "informational",
+    }
+}
+
+/// Parse a `ResultKind` from UTF-8 bytes without allocating.
+@inline
+pub fn ResultKind.from_bytes(b: [u8]) -> Option<ResultKind> {
+    let n: u64 = b.len()
+    if n == 4u64 {
+        if slice_eq_str(b, "fail") {
+            .Some(.Fail)
+        } else if slice_eq_str(b, "pass") {
+            .Some(.Pass)
+        } else if slice_eq_str(b, "open") {
+            .Some(.Open)
+        } else {
+            .None
+        }
+    } else if n == 6u64 && slice_eq_str(b, "review") {
+        .Some(.Review)
+    } else if n == 13u64 {
+        if slice_eq_str(b, "informational") {
+            .Some(.Informational)
+        } else if slice_eq_str(b, "notApplicable") {
+            .Some(.NotApplicable)
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+}
+
+/// Baseline state of a SARIF result relative to a previous run (`§3.27.24`).
+@derive(Copy, Eq, Show)
+pub enum BaselineState {
+    New,
+    Unchanged,
+    Updated,
+    Absent,
+}
+
+/// Canonical SARIF v2.1.0 JSON string spelling for `BaselineState`.
+@inline
+pub fn BaselineState.as_str(bs: BaselineState) -> str {
+    match bs {
+        .New => "new",
+        .Unchanged => "unchanged",
+        .Updated => "updated",
+        .Absent => "absent",
+    }
+}
+
+/// Parse a `BaselineState` from UTF-8 bytes without allocating.
+@inline
+pub fn BaselineState.from_bytes(b: [u8]) -> Option<BaselineState> {
+    let n: u64 = b.len()
+    if n == 3u64 && slice_eq_str(b, "new") {
+        .Some(.New)
+    } else if n == 9u64 && slice_eq_str(b, "unchanged") {
+        .Some(.Unchanged)
+    } else if n == 7u64 && slice_eq_str(b, "updated") {
+        .Some(.Updated)
+    } else if n == 6u64 && slice_eq_str(b, "absent") {
+        .Some(.Absent)
+    } else {
+        .None
+    }
+}
+
+/// Unit in which column numbers are measured in a run (`§3.14.23`).
+@derive(Copy, Eq, Show)
+pub enum ColumnKind {
+    Utf16CodeUnits,
+    UnicodeCodePoints,
+}
+
+/// Canonical SARIF v2.1.0 JSON string spelling for `ColumnKind`.
+@inline
+pub fn ColumnKind.as_str(ck: ColumnKind) -> str {
+    match ck {
+        .Utf16CodeUnits => "utf16CodeUnits",
+        .UnicodeCodePoints => "unicodeCodePoints",
+    }
+}
+
+/// Parse a `ColumnKind` from UTF-8 bytes without allocating.
+@inline
+pub fn ColumnKind.from_bytes(b: [u8]) -> Option<ColumnKind> {
+    if slice_eq_str(b, "utf16CodeUnits") {
+        .Some(.Utf16CodeUnits)
+    } else if slice_eq_str(b, "unicodeCodePoints") {
+        .Some(.UnicodeCodePoints)
+    } else {
+        .None
+    }
+}
+
+/// Persistence mechanism of a result suppression (`§3.35.3`).
+@derive(Copy, Eq, Show)
+pub enum SuppressionKind {
+    InSource,
+    External,
+}
+
+/// Canonical SARIF v2.1.0 JSON string spelling for `SuppressionKind`.
+@inline
+pub fn SuppressionKind.as_str(sk: SuppressionKind) -> str {
+    match sk {
+        .InSource => "inSource",
+        .External => "external",
+    }
+}
+
+/// Parse a `SuppressionKind` from UTF-8 bytes without allocating.
+@inline
+pub fn SuppressionKind.from_bytes(b: [u8]) -> Option<SuppressionKind> {
+    if slice_eq_str(b, "inSource") {
+        .Some(.InSource)
+    } else if slice_eq_str(b, "external") {
+        .Some(.External)
+    } else {
+        .None
+    }
+}
+
+/// Review status of a result suppression (`§3.35.4`).
+@derive(Copy, Eq, Show)
+pub enum SuppressionStatus {
+    Accepted,
+    UnderReview,
+}
+
+/// Canonical SARIF v2.1.0 JSON string spelling for `SuppressionStatus`.
+@inline
+pub fn SuppressionStatus.as_str(ss: SuppressionStatus) -> str {
+    match ss {
+        .Accepted => "accepted",
+        .UnderReview => "underReview",
+    }
+}
+
+/// Parse a `SuppressionStatus` from UTF-8 bytes without allocating.
+@inline
+pub fn SuppressionStatus.from_bytes(b: [u8]) -> Option<SuppressionStatus> {
+    if slice_eq_str(b, "accepted") {
+        .Some(.Accepted)
+    } else if slice_eq_str(b, "underReview") {
+        .Some(.UnderReview)
+    } else {
+        .None
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Messages, Artifacts & Locations
+// ---------------------------------------------------------------------------
+
+/// A message string in plain text and optional Markdown (`§3.12`).
+@derive(Eq, Show)
+pub struct MultiformatMessageString {
+    pub text: str,
+    pub markdown: Option<str> = .None,
+}
+
+/// Construct a `MultiformatMessageString` from plain text.
+pub fn MultiformatMessageString.from_text(move text: str) -> MultiformatMessageString {
+    MultiformatMessageString { text: text, markdown: .None }
+}
+
+/// Encapsulates a message intended to be read by the end user (`§3.11`).
+@derive(Eq, Show)
+pub struct Message {
+    pub text: Option<str> = .None,
+    pub markdown: Option<str> = .None,
+    pub id: Option<str> = .None,
+    pub arguments: Vec<str> = [],
+}
+
+/// Construct a `Message` with plain `text`.
+pub fn Message.from_text(move text: str) -> Message {
+    Message { text: .Some(text), markdown: .None, id: .None, arguments: [] }
+}
+
+/// Construct an empty `Message`.
+pub fn Message.empty() -> Message {
+    Message {}
+}
+
+/// Represents the contents of an artifact or source snippet (`§3.3`).
+@derive(Eq, Show)
+pub struct ArtifactContent {
+    pub text: Option<str> = .None,
+    pub binary: Option<str> = .None,
+    pub rendered: Option<MultiformatMessageString> = .None,
+}
+
+/// Construct an `ArtifactContent` containing UTF-8 text.
+pub fn ArtifactContent.from_text(move text: str) -> ArtifactContent {
+    ArtifactContent { text: .Some(text), binary: .None, rendered: .None }
+}
+
+/// Specifies the location of an artifact (`§3.4`).
+@derive(Eq, Show)
+pub struct ArtifactLocation {
+    pub uri: Option<str> = .None,
+    pub uri_base_id: Option<str> = .None,
+    pub index: Option<i64> = .None,
+    pub description: Option<Message> = .None,
+}
+
+/// Construct an `ArtifactLocation` with a URI.
+pub fn ArtifactLocation.from_uri(move uri: str) -> ArtifactLocation {
+    ArtifactLocation { uri: .Some(uri), uri_base_id: .None, index: .None, description: .None }
+}
+
+/// Construct an empty `ArtifactLocation`.
+pub fn ArtifactLocation.empty() -> ArtifactLocation {
+    ArtifactLocation {}
+}
+
+/// A region within an artifact where a result was detected (`§3.30`).
+@derive(Eq, Show)
+pub struct Region {
+    pub start_line: Option<i64> = .None,
+    pub start_column: Option<i64> = .None,
+    pub end_line: Option<i64> = .None,
+    pub end_column: Option<i64> = .None,
+    pub char_offset: Option<i64> = .None,
+    pub char_length: Option<i64> = .None,
+    pub byte_offset: Option<i64> = .None,
+    pub byte_length: Option<i64> = .None,
+    pub snippet: Option<ArtifactContent> = .None,
+    pub source_language: Option<str> = .None,
+    pub message: Option<Message> = .None,
+}
+
+/// Construct an empty `Region`.
+pub fn Region.empty() -> Region {
+    Region {}
+}
+
+/// Construct a 1-based line/column `Region`.
+pub fn Region.lines(start_line: i64, start_column: i64, end_line: i64, end_column: i64) -> Region {
+    Region {
+        start_line: .Some(start_line),
+        start_column: .Some(start_column),
+        end_line: .Some(end_line),
+        end_column: .Some(end_column),
+    }
+}
+
+/// A physical location relevant to a result (`§3.29`).
+@derive(Eq, Show)
+pub struct PhysicalLocation {
+    pub artifact_location: Option<ArtifactLocation> = .None,
+    pub r#region: Option<Region> = .None,
+    pub context_region: Option<Region> = .None,
+}
+
+/// Construct an empty `PhysicalLocation`.
+pub fn PhysicalLocation.empty() -> PhysicalLocation {
+    PhysicalLocation {}
+}
+
+/// A location within a programming artifact (`§3.28`).
+@derive(Eq, Show)
+pub struct Location {
+    pub id: Option<i64> = .None,
+    pub physical_location: Option<PhysicalLocation> = .None,
+    pub message: Option<Message> = .None,
+}
+
+/// Construct a `Location` pointing to a URI and `Region`.
+pub fn Location.physical(move uri: str, move reg: Region) -> Location {
+    Location {
+        id: .None,
+        physical_location: .Some(PhysicalLocation {
+            artifact_location: .Some(ArtifactLocation.from_uri(move uri)),
+            r#region: .Some(reg),
+            context_region: .None,
+        }),
+        message: .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Fixes & Suppressions
+// ---------------------------------------------------------------------------
+
+/// The replacement of a single region of an artifact (`§3.57`).
+@derive(Eq, Show)
+pub struct Replacement {
+    pub deleted_region: Region,
+    pub inserted_content: Option<ArtifactContent> = .None,
+}
+
+/// A change to a single artifact (`§3.56`).
+@derive(Eq, Show)
+pub struct ArtifactChange {
+    pub artifact_location: ArtifactLocation,
+    pub replacements: Vec<Replacement>,
+}
+
+/// A proposed fix for the problem indicated by a result (`§3.55`).
+@derive(Eq, Show)
+pub struct Fix {
+    pub description: Option<Message> = .None,
+    pub artifact_changes: Vec<ArtifactChange>,
+}
+
+/// A suppression that is relevant to a result (`§3.35`).
+@derive(Eq, Show)
+pub struct Suppression {
+    pub kind: SuppressionKind,
+    pub status: Option<SuppressionStatus> = .None,
+    pub justification: Option<str> = .None,
+    pub guid: Option<str> = .None,
+    pub location: Option<Location> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Tools, Rules, Invocations & Artifacts
+// ---------------------------------------------------------------------------
+
+/// Metadata describing a reporting item (rule) produced by an analysis tool (`§3.49`).
+@derive(Eq, Show)
+pub struct ReportingDescriptor {
+    pub id: str,
+    pub name: Option<str> = .None,
+    pub short_description: Option<MultiformatMessageString> = .None,
+    pub full_description: Option<MultiformatMessageString> = .None,
+    pub help_uri: Option<str> = .None,
+    /// Value of `defaultConfiguration.level` when present.
+    pub default_level: Option<Level> = .None,
+    /// Value of `defaultConfiguration.enabled` when present.
+    pub default_enabled: Option<bool> = .None,
+    /// Value of `defaultConfiguration.rank` when present.
+    pub default_rank: Option<f64> = .None,
+    /// Tags extracted from `properties.tags`.
+    pub tags: Vec<str> = [],
+}
+
+/// Construct a minimal `ReportingDescriptor` with the given `id`.
+pub fn ReportingDescriptor.new(move id: str) -> ReportingDescriptor {
+    ReportingDescriptor { id: id }
+}
+
+/// A component, such as a plug-in or the driver, of the analysis tool (`§3.19`).
+@derive(Eq, Show)
+pub struct ToolComponent {
+    pub name: str,
+    pub full_name: Option<str> = .None,
+    pub version: Option<str> = .None,
+    pub semantic_version: Option<str> = .None,
+    pub organization: Option<str> = .None,
+    pub information_uri: Option<str> = .None,
+    pub download_uri: Option<str> = .None,
+    pub guid: Option<str> = .None,
+    pub rules: Vec<ReportingDescriptor> = [],
+}
+
+/// Construct a minimal `ToolComponent` with `name`.
+pub fn ToolComponent.new(move name: str) -> ToolComponent {
+    ToolComponent { name: name }
+}
+
+/// The analysis tool that was run (`§3.18`).
+@derive(Eq, Show)
+pub struct Tool {
+    pub driver: ToolComponent,
+    pub extensions: Vec<ToolComponent> = [],
+}
+
+/// Construct a `Tool` with the given `driver`.
+pub fn Tool.new(move driver: ToolComponent) -> Tool {
+    Tool { driver: driver, extensions: [] }
+}
+
+/// The runtime environment of the analysis tool run (`§3.20`).
+@derive(Eq, Show)
+pub struct Invocation {
+    pub execution_successful: bool,
+    pub exit_code: Option<i64> = .None,
+    pub command_line: Option<str> = .None,
+    pub arguments: Vec<str> = [],
+    pub working_directory: Option<ArtifactLocation> = .None,
+    pub start_time_utc: Option<str> = .None,
+    pub end_time_utc: Option<str> = .None,
+    pub machine: Option<str> = .None,
+    pub account: Option<str> = .None,
+    pub process_id: Option<i64> = .None,
+}
+
+/// Construct a successful `Invocation`.
+pub fn Invocation.successful() -> Invocation {
+    Invocation { execution_successful: true }
+}
+
+/// A single artifact scanned or referenced in a run (`§3.24`).
+@derive(Eq, Show)
+pub struct Artifact {
+    pub location: Option<ArtifactLocation> = .None,
+    pub description: Option<Message> = .None,
+    pub parent_index: Option<i64> = .None,
+    pub offset: Option<i64> = .None,
+    pub length: Option<i64> = .None,
+    pub mime_type: Option<str> = .None,
+    pub encoding: Option<str> = .None,
+    pub source_language: Option<str> = .None,
+    pub contents: Option<ArtifactContent> = .None,
+    pub hashes: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub roles: Vec<str> = [],
+    pub last_modified_time_utc: Option<str> = .None,
+}
+
+/// Construct an empty `Artifact`.
+pub fn Artifact.empty() -> Artifact {
+    Artifact {}
+}
+
+/// Information describing a run's identity and role within an engineering system (`§3.17`).
+@derive(Eq, Show)
+pub struct RunAutomationDetails {
+    pub id: Option<str> = .None,
+    pub guid: Option<str> = .None,
+    pub correlation_guid: Option<str> = .None,
+    pub description: Option<Message> = .None,
+}
+
+// ---------------------------------------------------------------------------
+// Results, Runs & Root SARIF Log
+// ---------------------------------------------------------------------------
+
+/// A single finding reported by an analysis tool (`§3.27`).
+@derive(Eq, Show)
+pub struct Result {
+    pub rule_id: Option<str> = .None,
+    pub rule_index: Option<i64> = .None,
+    pub level: Option<Level> = .None,
+    pub kind: Option<ResultKind> = .None,
+    pub message: Message,
+    pub locations: Vec<Location> = [],
+    pub related_locations: Vec<Location> = [],
+    pub fingerprints: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub partial_fingerprints: std.BTreeMap<str, str> = std.BTreeMap.new(),
+    pub fixes: Vec<Fix> = [],
+    pub suppressions: Vec<Suppression> = [],
+    pub rank: Option<f64> = .None,
+    pub baseline_state: Option<BaselineState> = .None,
+    pub guid: Option<str> = .None,
+    pub correlation_guid: Option<str> = .None,
+    pub occurrence_count: Option<i64> = .None,
+}
+
+/// Construct a minimal `Result` with a message.
+pub fn Result.new(move message: Message) -> Result {
+    Result { message: message }
+}
+
+/// Resolve the effective `Level` of a `Result` according to OASIS SARIF v2.1.0 §3.27.10:
+/// - If `kind` is present and not `Fail`, effective level is `Level.None`.
+/// - Otherwise if `result.level` is present, return it.
+/// - Otherwise look up the rule's `default_level` by `rule_index` (or `rule_id`).
+/// - Otherwise default to `Level.Warning`.
+pub fn Result.effective_level(res: Result, run: Run) -> Level {
+    if res.kind is .Some(k) {
+        if k != .Fail {
+            return .None
+        }
+    }
+    if res.level is .Some(lv) {
+        return lv
+    }
+    let rules_len: u64 = run.tool.driver.rules.len()
+    if res.rule_index is .Some(idx) {
+        if idx >= 0i64 && idx.to_u64() < rules_len {
+            if run.tool.driver.rules[idx.to_u64()].default_level is .Some(dlv) {
+                return dlv
+            }
+        }
+    }
+    if res.rule_id is .Some(rid) {
+        let i: u64 = 0u64
+        while i < rules_len {
+            if run.tool.driver.rules[i].id == rid {
+                if run.tool.driver.rules[i].default_level is .Some(dlv) {
+                    return dlv
+                }
+                break
+            }
+            i += 1u64
+        }
+    }
+    .Warning
+}
+
+/// Describes a single run of an analysis tool and the results it produced (`§3.14`).
+@derive(Eq, Show)
+pub struct Run {
+    pub tool: Tool,
+    pub invocations: Vec<Invocation> = [],
+    pub artifacts: Vec<Artifact> = [],
+    pub results: Vec<Result> = [],
+    pub automation_details: Option<RunAutomationDetails> = .None,
+    pub column_kind: Option<ColumnKind> = .None,
+    pub language: Option<str> = .None,
+    pub baseline_guid: Option<str> = .None,
+}
+
+/// Construct a minimal `Run` for a tool driver name.
+pub fn Run.new(move driver_name: str) -> Run {
+    Run { tool: Tool.new(ToolComponent.new(move driver_name)) }
+}
+
+/// Top-level OASIS SARIF v2.1.0 log object (`§3.13`).
+@derive(Eq, Show)
+pub struct SarifLog {
+    /// Optional `$schema` URI.
+    pub schema: Option<str> = .None,
+    /// SARIF format version (must be `"2.1.0"`).
+    pub version: str = SARIF_VERSION_2_1_0,
+    /// Tool execution runs in this log.
+    pub runs: Vec<Run> = [],
+}
+
+/// Construct an empty SARIF v2.1.0 `SarifLog` with the official OASIS `$schema` URI.
+pub fn SarifLog.new() -> SarifLog {
+    SarifLog {
+        schema: .Some(SARIF_SCHEMA_URL),
+        version: SARIF_VERSION_2_1_0,
+        runs: [],
+    }
+}
+
+/// Total number of results across all runs in this log.
+pub fn SarifLog.total_results(log: SarifLog) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = log.runs.len()
+    while i < n {
+        total += log.runs[i].results.len()
+        i += 1u64
+    }
+    total
+}
+
+/// Total number of reporting descriptors (rules) across all run drivers in this log.
+pub fn SarifLog.total_rules(log: SarifLog) -> u64 {
+    let total: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = log.runs.len()
+    while i < n {
+        total += log.runs[i].tool.driver.rules.len()
+        i += 1u64
+    }
+    total
+}

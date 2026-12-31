@@ -1,0 +1,12 @@
+/// Pure Blood OASIS SARIF v2.1.0 (Static Analysis Results Interchange Format) codec:
+/// direct streaming JSON parser (zero `JsonValue` intermediate), complete v2.1.0 data model,
+/// zero-allocation streaming scanner/digester (`@budget(max_heap_allocs: 0)`), semantic
+/// validator, severity/rule aggregation, baseline diffing, and canonical JSON writer.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "sarif_report"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

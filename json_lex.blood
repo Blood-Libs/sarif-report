@@ -1,0 +1,962 @@
+/// Low-level zero-allocation RFC 8259 JSON streaming primitives over `[u8]`:
+/// SIMD whitespace skipping, SWAR/SIMD string scanning, full `\uXXXX` + UTF-16 surrogate
+/// pair escape decoding (both owned `str` and zero-alloc streaming FNV-1a hashing),
+/// fast ASCII integer/float parsing, and iterative zero-alloc unknown-value validation.
+namespace sarif_report
+
+/// Maximum fixed stack size for zero-alloc iterative value skipping (`skip_value`).
+priv const SKIP_STACK_CAP: u64 = 64u64
+
+/// Maximum stack buffer size for zero-alloc key decoding when a JSON key contains escapes.
+priv const KEY_BUF_CAP: u64 = 64u64
+
+/// Little-endian 4-byte literal words for O(1) keyword matching.
+priv const WORD_TRUE: u32 = 0x6575_7274u32
+priv const WORD_FALSE_TAIL: u32 = 0x6573_6c61u32
+priv const WORD_NULL: u32 = 0x6c6c_756eu32
+
+/// 16-byte copyable streaming JSON cursor tracking byte offset and container depth.
+@derive(Copy, Eq, Show)
+pub struct JsonCursor {
+    pub pos: u64,
+    pub depth: u64,
+}
+
+/// Construct a `JsonCursor` positioned at byte 0, depth 0.
+@inline(always)
+pub fn JsonCursor.new() -> JsonCursor {
+    JsonCursor { pos: 0u64, depth: 0u64 }
+}
+
+/// Zero-allocation result of scanning a JSON string literal.
+@derive(Copy, Eq, Show)
+priv struct RawStrSpan {
+    pub start: u64,
+    pub end: u64,
+    pub has_escape: bool,
+}
+
+/// Zero-allocation hash + metadata of a decoded JSON string.
+@derive(Copy, Eq, Show)
+pub struct StrDigest {
+    pub hash: u64,
+    pub byte_len: u64,
+}
+
+/// Fixed stack buffer for decoding escaped short keys or enum values with zero heap allocs.
+priv struct StackKeyBuf {
+    pub buf: [u8; 64],
+    pub len: u64,
+}
+
+/// RFC 8259 §2 whitespace predicate (` `, `\t`, `\n`, `\r`).
+@inline(always)
+priv fn is_json_ws(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r'
+}
+
+/// True iff `c` is an ASCII digit `'0'..='9'`.
+@inline(always)
+@overflow(wrap)
+priv fn is_digit(c: u8) -> bool {
+    (c - '0') <= 9u8
+}
+
+/// Decode a single ASCII hex digit, or return `0xff` if invalid.
+@inline(always)
+priv fn hex_nibble(c: u8) -> u8 {
+    if c >= '0' && c <= '9' {
+        c - '0'
+    } else if c >= 'a' && c <= 'f' {
+        (c - 'a') + 10u8
+    } else if c >= 'A' && c <= 'F' {
+        (c - 'A') + 10u8
+    } else {
+        0xffu8
+    }
+}
+
+/// Check if `pos` is at a valid JSON value boundary (EOF, whitespace, `,`, `]`, `}`).
+@inline(always)
+priv fn at_value_end(data: [u8], pos: u64) -> bool {
+    if pos >= data.len() {
+        return true
+    }
+    let c: u8 = data[pos]
+    c == ',' || c == ']' || c == '}' || is_json_ws(c)
+}
+
+/// Advance cursor past RFC 8259 whitespace using a 1-byte fast path + 32-byte SIMD scan.
+@inline(always)
+@overflow(wrap)
+priv fn skip_ws(mut c: JsonCursor, data: [u8]) {
+    let n: u64 = data.len()
+    let i: u64 = c.pos
+    if i >= n {
+        return
+    }
+    let b0: u8 = data[i]
+    if b0 != ' ' && b0 != '\n' && b0 != '\t' && b0 != '\r' {
+        return
+    }
+    i += 1u64
+    if i < n {
+        let b1: u8 = data[i]
+        if b1 != ' ' && b1 != '\n' && b1 != '\t' && b1 != '\r' {
+            c.pos = i
+            return
+        }
+    }
+    if n >= 32u64 && i <= n - 32u64 {
+        let lim: u64 = n - 32u64
+        let vsp: simd<u8, 32> = std.simd.u8x32.splat(32u8)
+        let vtab: simd<u8, 32> = std.simd.u8x32.splat(9u8)
+        let vnl: simd<u8, 32> = std.simd.u8x32.splat(10u8)
+        let vcr: simd<u8, 32> = std.simd.u8x32.splat(13u8)
+        while i <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let nonws: u32 = ((v == vsp) | (v == vtab) | (v == vnl) | (v == vcr)).bitmask() ^ 0xffff_ffffu32
+            if nonws != 0u32 {
+                c.pos = i + nonws.trailing_zeros().to_u64()
+                return
+            }
+            i += 32u64
+        }
+    }
+    while i < n && is_json_ws(data[i]) {
+        i += 1u64
+    }
+    c.pos = i
+}
+
+/// Peek the next non-whitespace byte, failing with `UnexpectedEof` at EOF.
+@inline(always)
+priv fn peek_byte(mut c: JsonCursor, data: [u8]) -> u8 fails { SarifError } {
+    skip_ws(mut c, data)
+    if c.pos >= data.len() {
+        fail SarifError.UnexpectedEof { offset: c.pos }
+    }
+    data[c.pos]
+}
+
+/// Consume an expected single ASCII delimiter byte after skipping whitespace.
+@inline(always)
+priv fn expect_byte(mut c: JsonCursor, data: [u8], expected: u8) fails { SarifError } {
+    skip_ws(mut c, data)
+    if c.pos >= data.len() {
+        fail SarifError.UnexpectedEof { offset: c.pos }
+    }
+    if data[c.pos] != expected {
+        fail SarifError.ExpectedChar { offset: c.pos, expected: expected }
+    }
+    c.pos += 1u64
+}
+
+/// Enter a JSON object `{`, checking `limits.max_depth`.
+@inline(always)
+priv fn enter_object(mut c: JsonCursor, data: [u8], limits: SarifLimits) fails { SarifError } {
+    skip_ws(mut c, data)
+    if c.pos >= data.len() {
+        fail SarifError.UnexpectedEof { offset: c.pos }
+    }
+    if data[c.pos] != '{' {
+        fail SarifError.ExpectedObject { offset: c.pos }
+    }
+    if c.depth >= limits.max_depth {
+        fail SarifError.DepthLimitExceeded { offset: c.pos }
+    }
+    c.pos += 1u64
+    c.depth += 1u64
+}
+
+/// Leave a JSON object after `}` has been consumed.
+@inline(always)
+priv fn leave_container(mut c: JsonCursor) {
+    if c.depth > 0u64 {
+        c.depth -= 1u64
+    }
+}
+
+/// Enter a JSON array `[`, checking `limits.max_depth`.
+@inline(always)
+priv fn enter_array(mut c: JsonCursor, data: [u8], limits: SarifLimits) fails { SarifError } {
+    skip_ws(mut c, data)
+    if c.pos >= data.len() {
+        fail SarifError.UnexpectedEof { offset: c.pos }
+    }
+    if data[c.pos] != '[' {
+        fail SarifError.ExpectedArray { offset: c.pos }
+    }
+    if c.depth >= limits.max_depth {
+        fail SarifError.DepthLimitExceeded { offset: c.pos }
+    }
+    c.pos += 1u64
+    c.depth += 1u64
+}
+
+/// If the next non-whitespace token is `null`, consume it and return `true`.
+@inline(always)
+@overflow(wrap)
+priv fn try_consume_null(mut c: JsonCursor, data: [u8]) -> bool fails { SarifError } {
+    skip_ws(mut c, data)
+    let p: u64 = c.pos
+    if p < data.len() && data[p] == 'n' {
+        if data.len() - p >= 4u64
+            && std.bytes.load_u32_le(data, p) == WORD_NULL
+            && at_value_end(data, p + 4u64)
+        {
+            c.pos = p + 4u64
+            return true
+        }
+        fail SarifError.InvalidLiteral { offset: p }
+    }
+    false
+}
+
+/// Read a JSON boolean (`true` or `false`).
+@inline(always)
+@overflow(wrap)
+priv fn read_bool(mut c: JsonCursor, data: [u8]) -> bool fails { SarifError } {
+    skip_ws(mut c, data)
+    let p: u64 = c.pos
+    let n: u64 = data.len()
+    if p >= n {
+        fail SarifError.UnexpectedEof { offset: p }
+    }
+    let ch: u8 = data[p]
+    if ch == 't' {
+        if n - p >= 4u64
+            && std.bytes.load_u32_le(data, p) == WORD_TRUE
+            && at_value_end(data, p + 4u64)
+        {
+            c.pos = p + 4u64
+            return true
+        }
+        fail SarifError.InvalidLiteral { offset: p }
+    } else if ch == 'f' {
+        if n - p >= 5u64
+            && std.bytes.load_u32_le(data, p + 1u64) == WORD_FALSE_TAIL
+            && at_value_end(data, p + 5u64)
+        {
+            c.pos = p + 5u64
+            return false
+        }
+        fail SarifError.InvalidLiteral { offset: p }
+    }
+    fail SarifError.ExpectedBool { offset: p }
+}
+
+/// Find the next byte inside a JSON string that is `"`, `\`, or control `< 0x20` using
+/// 32-byte SIMD (`std.simd.u8x32`) with scalar tail.
+@inline(always)
+@overflow(wrap)
+priv fn find_string_stop(data: [u8], from: u64) -> u64 {
+    let n: u64 = data.len()
+    let i: u64 = from
+    if n >= 32u64 && i <= n - 32u64 {
+        let lim: u64 = n - 32u64
+        let vq: simd<u8, 32> = std.simd.u8x32.splat(0x22u8)
+        let vb: simd<u8, 32> = std.simd.u8x32.splat(0x5cu8)
+        let vsp: simd<u8, 32> = std.simd.u8x32.splat(0x20u8)
+        while i <= lim {
+            let v: simd<u8, 32> = std.simd.u8x32.load(data, i)
+            let hit: u32 = ((v == vq) | (v == vb) | (v < vsp)).bitmask()
+            if hit != 0u32 {
+                return i + hit.trailing_zeros().to_u64()
+            }
+            i += 32u64
+        }
+    }
+    while i < n {
+        let b: u8 = data[i]
+        if b == '"' || b == '\\' || b < 0x20u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Parse 4 hex digits at `data[pos..pos+4]` as a `u32` UTF-16 code unit.
+@inline(always)
+priv fn parse_hex4(data: [u8], pos: u64) -> u32 fails { SarifError } {
+    if pos + 4u64 > data.len() {
+        fail SarifError.UnexpectedEof { offset: pos }
+    }
+    let h0: u8 = hex_nibble(data[pos])
+    let h1: u8 = hex_nibble(data[pos + 1u64])
+    let h2: u8 = hex_nibble(data[pos + 2u64])
+    let h3: u8 = hex_nibble(data[pos + 3u64])
+    if (h0 | h1 | h2 | h3) == 0xffu8 {
+        fail SarifError.InvalidUnicodeEscape { offset: pos }
+    }
+    (h0.to_u32() << 12u32) | (h1.to_u32() << 8u32) | (h2.to_u32() << 4u32) | h3.to_u32()
+}
+
+/// Decode one escape sequence starting right after `\` at `data[pos]`, advancing `pos`
+/// and returning the decoded Unicode scalar value.
+@inline
+priv fn decode_escape_cp(data: [u8], pos: u64) -> (u32, u64) fails { SarifError } {
+    let n: u64 = data.len()
+    if pos >= n {
+        fail SarifError.UnexpectedEof { offset: pos }
+    }
+    let esc: u8 = data[pos]
+    let next: u64 = pos + 1u64
+    if esc == '"' {
+        (0x22u32, next)
+    } else if esc == '\\' {
+        (0x5cu32, next)
+    } else if esc == '/' {
+        (0x2fu32, next)
+    } else if esc == 'b' {
+        (0x08u32, next)
+    } else if esc == 'f' {
+        (0x0cu32, next)
+    } else if esc == 'n' {
+        (0x0au32, next)
+    } else if esc == 'r' {
+        (0x0du32, next)
+    } else if esc == 't' {
+        (0x09u32, next)
+    } else if esc == 'u' {
+        let u1: u32 = parse_hex4(data, next)?
+        let p2: u64 = next + 4u64
+        if u1 >= 0xd800u32 && u1 <= 0xdbffu32 {
+            // High surrogate: must be followed immediately by `\uXXXX` low surrogate.
+            if p2 + 6u64 > n || data[p2] != '\\' || data[p2 + 1u64] != 'u' {
+                fail SarifError.UnpairedSurrogate { offset: pos }
+            }
+            let u2: u32 = parse_hex4(data, p2 + 2u64)?
+            if u2 < 0xdc00u32 || u2 > 0xdfffu32 {
+                fail SarifError.UnpairedSurrogate { offset: p2 }
+            }
+            let cp: u32 = 0x1_0000u32 + (((u1 - 0xd800u32) << 10u32) | (u2 - 0xdc00u32))
+            (cp, p2 + 6u64)
+        } else if u1 >= 0xdc00u32 && u1 <= 0xdfffu32 {
+            fail SarifError.UnpairedSurrogate { offset: pos }
+        } else {
+            (u1, p2)
+        }
+    } else {
+        fail SarifError.InvalidEscape { offset: pos }
+    }
+}
+
+/// Scan a JSON string literal starting at the opening `"`, fully validating escapes,
+/// UTF-16 surrogates, unescaped control chars, and raw UTF-8 slices without allocating.
+@inline
+priv fn scan_raw_string(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> RawStrSpan fails { SarifError } {
+    skip_ws(mut c, data)
+    let n: u64 = data.len()
+    if c.pos >= n {
+        fail SarifError.UnexpectedEof { offset: c.pos }
+    }
+    if data[c.pos] != '"' {
+        fail SarifError.ExpectedString { offset: c.pos }
+    }
+    let start: u64 = c.pos + 1u64
+    let i: u64 = find_string_stop(data, start)
+    if i >= n {
+        fail SarifError.UnexpectedEof { offset: i }
+    }
+    let stop: u8 = data[i]
+    if stop == '"' {
+        let slen: u64 = i - start
+        if slen > limits.max_string_bytes {
+            fail SarifError.LimitExceeded { offset: start }
+        }
+        if !std.bytes.is_valid_utf8_range(data, start, i) {
+            fail SarifError.InvalidUtf8 { offset: start }
+        }
+        c.pos = i + 1u64
+        return RawStrSpan { start: start, end: i, has_escape: false }
+    }
+    if stop < 0x20u8 {
+        fail SarifError.ControlCharInString { offset: i }
+    }
+    // Escaped string slow path: validate every raw chunk + escape sequence.
+    let seg_start: u64 = start
+    let pos: u64 = i
+    loop {
+        if pos > seg_start {
+            if !std.bytes.is_valid_utf8_range(data, seg_start, pos) {
+                fail SarifError.InvalidUtf8 { offset: seg_start }
+            }
+        }
+        let (_, after) = decode_escape_cp(data, pos + 1u64)?
+        seg_start = after
+        let nxt: u64 = find_string_stop(data, seg_start)
+        if nxt >= n {
+            fail SarifError.UnexpectedEof { offset: nxt }
+        }
+        let ch: u8 = data[nxt]
+        if ch == '"' {
+            if nxt > seg_start {
+                if !std.bytes.is_valid_utf8_range(data, seg_start, nxt) {
+                    fail SarifError.InvalidUtf8 { offset: seg_start }
+                }
+            }
+            if nxt - start > limits.max_string_bytes * 6u64 {
+                fail SarifError.LimitExceeded { offset: start }
+            }
+            c.pos = nxt + 1u64
+            return RawStrSpan { start: start, end: nxt, has_escape: true }
+        }
+        if ch < 0x20u8 {
+            fail SarifError.ControlCharInString { offset: nxt }
+        }
+        pos = nxt
+    }
+}
+
+/// Push a Unicode scalar value `cp` as UTF-8 bytes into a `std.bytes.Bytes` buffer.
+@inline
+priv fn push_cp_utf8(mut out: std.bytes.Bytes, cp: u32) {
+    if cp <= 0x7fu32 {
+        out.push_byte(cp.to_u8())
+    } else if cp <= 0x7ffu32 {
+        out.push_byte((0xc0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else if cp <= 0xffffu32 {
+        out.push_byte((0xe0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    } else {
+        out.push_byte((0xf0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3fu32)).to_u8())
+    }
+}
+
+/// Decode an owned `str` from a JSON string literal (direct slice fast path when unescaped).
+priv fn read_string(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> str fails { SarifError } {
+    let raw: RawStrSpan = scan_raw_string(mut c, data, limits)?
+    if !raw.has_escape {
+        return std.bytes.to_str(data[raw.start..raw.end]) catch {
+            std.Malformed { .. } => fail SarifError.InvalidUtf8 { offset: raw.start },
+        }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.end - raw.start)
+    let pos: u64 = raw.start
+    while pos < raw.end {
+        let stop: u64 = std.bytes.find_byte(data, pos, raw.end, '\\')
+        if stop > pos {
+            out.push_bytes(data[pos..stop])
+        }
+        if stop >= raw.end {
+            break
+        }
+        let (cp, after) = decode_escape_cp(data, stop + 1u64)?
+        push_cp_utf8(mut out, cp)
+        if out.len() > limits.max_string_bytes {
+            fail SarifError.LimitExceeded { offset: raw.start }
+        }
+        pos = after
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail SarifError.InvalidUtf8 { offset: raw.start },
+    }
+}
+
+/// Decode a JSON string directly into a canonical FNV-1a 64-bit `StrDigest` with
+/// **0 heap allocations** (fast SIMD path for unescaped strings, streaming UTF-8 escape
+/// decoding for escaped strings).
+@inline
+@overflow(wrap)
+priv fn hash_string_zero_alloc(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> StrDigest fails { SarifError } {
+    skip_ws(mut c, data)
+    let n: u64 = data.len()
+    if c.pos >= n {
+        fail SarifError.UnexpectedEof { offset: c.pos }
+    }
+    if data[c.pos] != '"' {
+        fail SarifError.ExpectedString { offset: c.pos }
+    }
+    let start: u64 = c.pos + 1u64
+    let i: u64 = find_string_stop(data, start)
+    if i >= n {
+        fail SarifError.UnexpectedEof { offset: i }
+    }
+    let stop: u8 = data[i]
+    if stop == '"' {
+        let slen: u64 = i - start
+        if slen > limits.max_string_bytes {
+            fail SarifError.LimitExceeded { offset: start }
+        }
+        if !std.bytes.is_valid_utf8_range(data, start, i) {
+            fail SarifError.InvalidUtf8 { offset: start }
+        }
+        c.pos = i + 1u64
+        let h: u64 = fnv_hash_bytes(data[start..i])
+        return StrDigest { hash: h, byte_len: slen }
+    }
+    if stop < 0x20u8 {
+        fail SarifError.ControlCharInString { offset: i }
+    }
+    let h: u64 = FNV_OFFSET
+    let blen: u64 = 0u64
+    let seg_start: u64 = start
+    let pos: u64 = i
+    loop {
+        if pos > seg_start {
+            if !std.bytes.is_valid_utf8_range(data, seg_start, pos) {
+                fail SarifError.InvalidUtf8 { offset: seg_start }
+            }
+            h = fnv_fold_bytes(h, data[seg_start..pos])
+            blen += pos - seg_start
+        }
+        let (cp, after) = decode_escape_cp(data, pos + 1u64)?
+        let (h2, blen2) = fnv_fold_cp_utf8(h, blen, cp)
+        h = h2
+        blen = blen2
+        if blen > limits.max_string_bytes {
+            fail SarifError.LimitExceeded { offset: start }
+        }
+        seg_start = after
+        let nxt: u64 = find_string_stop(data, seg_start)
+        if nxt >= n {
+            fail SarifError.UnexpectedEof { offset: nxt }
+        }
+        let ch: u8 = data[nxt]
+        if ch == '"' {
+            if nxt > seg_start {
+                if !std.bytes.is_valid_utf8_range(data, seg_start, nxt) {
+                    fail SarifError.InvalidUtf8 { offset: seg_start }
+                }
+                h = fnv_fold_bytes(h, data[seg_start..nxt])
+                blen += nxt - seg_start
+            }
+            if blen > limits.max_string_bytes {
+                fail SarifError.LimitExceeded { offset: start }
+            }
+            c.pos = nxt + 1u64
+            return StrDigest { hash: fnv_mix(h, blen), byte_len: blen }
+        }
+        if ch < 0x20u8 {
+            fail SarifError.ControlCharInString { offset: nxt }
+        }
+        pos = nxt
+    }
+}
+
+/// Push a Unicode scalar value into a fixed 64-byte stack buffer (truncates cleanly if > 64).
+@inline
+priv fn stack_key_push_cp(mut kb: StackKeyBuf, cp: u32) -> bool {
+    if cp <= 0x7fu32 {
+        if kb.len + 1u64 > KEY_BUF_CAP { return false }
+        kb.buf[kb.len] = cp.to_u8()
+        kb.len += 1u64
+        true
+    } else if cp <= 0x7ffu32 {
+        if kb.len + 2u64 > KEY_BUF_CAP { return false }
+        kb.buf[kb.len] = (0xc0u32 | (cp >> 6u32)).to_u8()
+        kb.buf[kb.len + 1u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        kb.len += 2u64
+        true
+    } else if cp <= 0xffffu32 {
+        if kb.len + 3u64 > KEY_BUF_CAP { return false }
+        kb.buf[kb.len] = (0xe0u32 | (cp >> 12u32)).to_u8()
+        kb.buf[kb.len + 1u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+        kb.buf[kb.len + 2u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        kb.len += 3u64
+        true
+    } else {
+        if kb.len + 4u64 > KEY_BUF_CAP { return false }
+        kb.buf[kb.len] = (0xf0u32 | (cp >> 18u32)).to_u8()
+        kb.buf[kb.len + 1u64] = (0x80u32 | ((cp >> 12u32) & 0x3fu32)).to_u8()
+        kb.buf[kb.len + 2u64] = (0x80u32 | ((cp >> 6u32) & 0x3fu32)).to_u8()
+        kb.buf[kb.len + 3u64] = (0x80u32 | (cp & 0x3fu32)).to_u8()
+        kb.len += 4u64
+        true
+    }
+}
+
+/// Decode a short escaped JSON string (e.g., object key or enum value) into a stack buffer.
+/// Returns `true` if decoded length fit within 64 bytes.
+priv fn decode_short_escaped(data: [u8], raw: RawStrSpan, mut kb: StackKeyBuf) -> bool fails { SarifError } {
+    kb.len = 0u64
+    let pos: u64 = raw.start
+    while pos < raw.end {
+        let stop: u64 = std.bytes.find_byte(data, pos, raw.end, '\\')
+        let seg_len: u64 = stop - pos
+        if kb.len + seg_len > KEY_BUF_CAP {
+            return false
+        }
+        let j: u64 = 0u64
+        while j < seg_len {
+            kb.buf[kb.len + j] = data[pos + j]
+            j += 1u64
+        }
+        kb.len += seg_len
+        if stop >= raw.end {
+            break
+        }
+        let (cp, after) = decode_escape_cp(data, stop + 1u64)?
+        if !stack_key_push_cp(mut kb, cp) {
+            return false
+        }
+        pos = after
+    }
+    true
+}
+
+/// Zero-allocation exact equality between a scanned `RawStrSpan` (escaped or unescaped) and `lit`.
+@inline
+priv fn raw_str_eq(data: [u8], raw: RawStrSpan, lit: str) -> bool fails { SarifError } {
+    if !raw.has_escape {
+        return bytes_eq_str(data, raw.start, raw.end, lit)
+    }
+    let kb: StackKeyBuf = StackKeyBuf { buf: [0u8; 64], len: 0u64 }
+    if !decode_short_escaped(data, raw, mut kb)? {
+        return false
+    }
+    slice_eq_str(kb.buf[0u64..kb.len], lit)
+}
+
+/// Read an object key `"key"` and the following `:` separator without allocating.
+@inline(always)
+priv fn read_key_span(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> RawStrSpan fails { SarifError } {
+    let raw: RawStrSpan = scan_raw_string(mut c, data, limits)?
+    expect_byte(mut c, data, ':')?
+    raw
+}
+
+/// Read a signed 64-bit integer from JSON with fast ASCII accumulation and overflow checking.
+@inline
+priv fn read_i64(mut c: JsonCursor, data: [u8]) -> i64 fails { SarifError } {
+    skip_ws(mut c, data)
+    let n: u64 = data.len()
+    let start: u64 = c.pos
+    if start >= n {
+        fail SarifError.UnexpectedEof { offset: start }
+    }
+    let i: u64 = start
+    let neg: bool = false
+    if data[i] == '-' {
+        neg = true
+        i += 1u64
+        if i >= n {
+            fail SarifError.InvalidNumber { offset: start }
+        }
+    }
+    let d0: u8 = data[i]
+    if !is_digit(d0) {
+        fail SarifError.ExpectedNumber { offset: start }
+    }
+    let acc: u64 = (d0 - '0').to_u64()
+    i += 1u64
+    if d0 == '0' {
+        if i < n && is_digit(data[i]) {
+            fail SarifError.InvalidNumber { offset: start }
+        }
+    } else {
+        let limit: u64 = if neg { 9223372036854775808u64 } else { 9223372036854775807u64 }
+        while i < n && is_digit(data[i]) {
+            let dig: u64 = (data[i] - '0').to_u64()
+            if acc > (limit - dig) / 10u64 {
+                fail SarifError.InvalidNumber { offset: start }
+            }
+            acc = acc * 10u64 + dig
+            i += 1u64
+        }
+    }
+    if !at_value_end(data, i) {
+        fail SarifError.InvalidNumber { offset: start }
+    }
+    c.pos = i
+    if neg {
+        if acc == 9223372036854775808u64 {
+            std.i64.MIN
+        } else {
+            0i64 - acc.to_i64()
+        }
+    } else {
+        acc.to_i64()
+    }
+}
+
+/// Scan an RFC 8259 JSON number grammar and return its end byte offset.
+@inline
+priv fn scan_number_end(data: [u8], start: u64) -> u64 fails { SarifError } {
+    let n: u64 = data.len()
+    let i: u64 = start
+    if i >= n {
+        fail SarifError.UnexpectedEof { offset: start }
+    }
+    if data[i] == '-' {
+        i += 1u64
+        if i >= n {
+            fail SarifError.InvalidNumber { offset: start }
+        }
+    }
+    let d0: u8 = data[i]
+    if !is_digit(d0) {
+        fail SarifError.ExpectedNumber { offset: start }
+    }
+    i += 1u64
+    if d0 == '0' {
+        if i < n && is_digit(data[i]) {
+            fail SarifError.InvalidNumber { offset: start }
+        }
+    } else {
+        while i < n && is_digit(data[i]) {
+            i += 1u64
+        }
+    }
+    if i < n && data[i] == '.' {
+        i += 1u64
+        if i >= n || !is_digit(data[i]) {
+            fail SarifError.InvalidNumber { offset: start }
+        }
+        while i < n && is_digit(data[i]) {
+            i += 1u64
+        }
+    }
+    if i < n && (data[i] == 'e' || data[i] == 'E') {
+        i += 1u64
+        if i < n && (data[i] == '+' || data[i] == '-') {
+            i += 1u64
+        }
+        if i >= n || !is_digit(data[i]) {
+            fail SarifError.InvalidNumber { offset: start }
+        }
+        while i < n && is_digit(data[i]) {
+            i += 1u64
+        }
+    }
+    if !at_value_end(data, i) {
+        fail SarifError.InvalidNumber { offset: start }
+    }
+    i
+}
+
+/// Read a JSON floating-point number (`f64`).
+priv fn read_f64(mut c: JsonCursor, data: [u8]) -> f64 fails { SarifError } {
+    skip_ws(mut c, data)
+    let start: u64 = c.pos
+    let end: u64 = scan_number_end(data, start)?
+    let v: f64 = std.num.parse_f64_bytes(data[start..end]) catch {
+        std.Malformed { .. } => fail SarifError.InvalidNumber { offset: start },
+    }
+    c.pos = end
+    v
+}
+
+/// Zero-allocation iterative RFC 8259 validator & skipper for any JSON value.
+/// Guarantees malformed unknown properties are rejected instead of silently ignored.
+priv fn skip_value(mut c: JsonCursor, data: [u8], limits: SarifLimits) fails { SarifError } {
+    // Fixed stack storing container kind: 1 = object, 2 = array.
+    let stack: [u8; 64] = [0u8; 64]
+    let sp: u64 = 0u64
+    let n: u64 = data.len()
+
+    loop {
+        skip_ws(mut c, data)
+        if c.pos >= n {
+            fail SarifError.UnexpectedEof { offset: c.pos }
+        }
+        let ch: u8 = data[c.pos]
+        if ch == '{' {
+            if c.depth + sp >= limits.max_depth || sp >= SKIP_STACK_CAP {
+                fail SarifError.DepthLimitExceeded { offset: c.pos }
+            }
+            c.pos += 1u64
+            skip_ws(mut c, data)
+            if c.pos >= n {
+                fail SarifError.UnexpectedEof { offset: c.pos }
+            }
+            if data[c.pos] == '}' {
+                c.pos += 1u64
+            } else {
+                stack[sp] = 1u8
+                sp += 1u64
+                let _ = scan_raw_string(mut c, data, limits)?
+                expect_byte(mut c, data, ':')?
+                continue
+            }
+        } else if ch == '[' {
+            if c.depth + sp >= limits.max_depth || sp >= SKIP_STACK_CAP {
+                fail SarifError.DepthLimitExceeded { offset: c.pos }
+            }
+            c.pos += 1u64
+            skip_ws(mut c, data)
+            if c.pos >= n {
+                fail SarifError.UnexpectedEof { offset: c.pos }
+            }
+            if data[c.pos] == ']' {
+                c.pos += 1u64
+            } else {
+                stack[sp] = 2u8
+                sp += 1u64
+                continue
+            }
+        } else if ch == '"' {
+            let _ = scan_raw_string(mut c, data, limits)?
+        } else if ch == 't' || ch == 'f' {
+            let _ = read_bool(mut c, data)?
+        } else if ch == 'n' {
+            if !try_consume_null(mut c, data)? {
+                fail SarifError.InvalidLiteral { offset: c.pos }
+            }
+        } else if ch == '-' || is_digit(ch) {
+            c.pos = scan_number_end(data, c.pos)?
+        } else {
+            fail SarifError.UnexpectedByte { offset: c.pos, byte: ch }
+        }
+
+        // Unwind closed containers or advance to next sibling element/key.
+        let need_value: bool = false
+        while sp > 0u64 {
+            skip_ws(mut c, data)
+            if c.pos >= n {
+                fail SarifError.UnexpectedEof { offset: c.pos }
+            }
+            let top: u8 = stack[sp - 1u64]
+            let sep: u8 = data[c.pos]
+            if top == 1u8 {
+                if sep == ',' {
+                    c.pos += 1u64
+                    let _ = scan_raw_string(mut c, data, limits)?
+                    expect_byte(mut c, data, ':')?
+                    need_value = true
+                    break
+                } else if sep == '}' {
+                    c.pos += 1u64
+                    sp -= 1u64
+                } else {
+                    fail SarifError.ExpectedChar { offset: c.pos, expected: '}' }
+                }
+            } else {
+                if sep == ',' {
+                    c.pos += 1u64
+                    need_value = true
+                    break
+                } else if sep == ']' {
+                    c.pos += 1u64
+                    sp -= 1u64
+                } else {
+                    fail SarifError.ExpectedChar { offset: c.pos, expected: ']' }
+                }
+            }
+        }
+        if !need_value {
+            return
+        }
+    }
+}
+
+/// Decode a `Level` from the next JSON string token without allocating.
+priv fn read_level_enum(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> Level fails { SarifError } {
+    let raw: RawStrSpan = scan_raw_string(mut c, data, limits)?
+    if !raw.has_escape {
+        let .Some(lv) = Level.from_bytes(data[raw.start..raw.end]) else {
+            fail SarifError.InvalidEnumValue { offset: raw.start }
+        }
+        return lv
+    }
+    let kb: StackKeyBuf = StackKeyBuf { buf: [0u8; 64], len: 0u64 }
+    if !decode_short_escaped(data, raw, mut kb)? {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    let .Some(lv) = Level.from_bytes(kb.buf[0u64..kb.len]) else {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    lv
+}
+
+/// Decode a `ResultKind` from the next JSON string token without allocating.
+priv fn read_result_kind_enum(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> ResultKind fails { SarifError } {
+    let raw: RawStrSpan = scan_raw_string(mut c, data, limits)?
+    if !raw.has_escape {
+        let .Some(rk) = ResultKind.from_bytes(data[raw.start..raw.end]) else {
+            fail SarifError.InvalidEnumValue { offset: raw.start }
+        }
+        return rk
+    }
+    let kb: StackKeyBuf = StackKeyBuf { buf: [0u8; 64], len: 0u64 }
+    if !decode_short_escaped(data, raw, mut kb)? {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    let .Some(rk) = ResultKind.from_bytes(kb.buf[0u64..kb.len]) else {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    rk
+}
+
+/// Decode a `BaselineState` from the next JSON string token without allocating.
+priv fn read_baseline_state_enum(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> BaselineState fails { SarifError } {
+    let raw: RawStrSpan = scan_raw_string(mut c, data, limits)?
+    if !raw.has_escape {
+        let .Some(bs) = BaselineState.from_bytes(data[raw.start..raw.end]) else {
+            fail SarifError.InvalidEnumValue { offset: raw.start }
+        }
+        return bs
+    }
+    let kb: StackKeyBuf = StackKeyBuf { buf: [0u8; 64], len: 0u64 }
+    if !decode_short_escaped(data, raw, mut kb)? {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    let .Some(bs) = BaselineState.from_bytes(kb.buf[0u64..kb.len]) else {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    bs
+}
+
+/// Decode a `ColumnKind` from the next JSON string token without allocating.
+priv fn read_column_kind_enum(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> ColumnKind fails { SarifError } {
+    let raw: RawStrSpan = scan_raw_string(mut c, data, limits)?
+    if !raw.has_escape {
+        let .Some(ck) = ColumnKind.from_bytes(data[raw.start..raw.end]) else {
+            fail SarifError.InvalidEnumValue { offset: raw.start }
+        }
+        return ck
+    }
+    let kb: StackKeyBuf = StackKeyBuf { buf: [0u8; 64], len: 0u64 }
+    if !decode_short_escaped(data, raw, mut kb)? {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    let .Some(ck) = ColumnKind.from_bytes(kb.buf[0u64..kb.len]) else {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    ck
+}
+
+/// Decode a `SuppressionKind` from the next JSON string token without allocating.
+priv fn read_suppression_kind_enum(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> SuppressionKind fails { SarifError } {
+    let raw: RawStrSpan = scan_raw_string(mut c, data, limits)?
+    if !raw.has_escape {
+        let .Some(sk) = SuppressionKind.from_bytes(data[raw.start..raw.end]) else {
+            fail SarifError.InvalidEnumValue { offset: raw.start }
+        }
+        return sk
+    }
+    let kb: StackKeyBuf = StackKeyBuf { buf: [0u8; 64], len: 0u64 }
+    if !decode_short_escaped(data, raw, mut kb)? {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    let .Some(sk) = SuppressionKind.from_bytes(kb.buf[0u64..kb.len]) else {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    sk
+}
+
+/// Decode a `SuppressionStatus` from the next JSON string token without allocating.
+priv fn read_suppression_status_enum(mut c: JsonCursor, data: [u8], limits: SarifLimits) -> SuppressionStatus fails { SarifError } {
+    let raw: RawStrSpan = scan_raw_string(mut c, data, limits)?
+    if !raw.has_escape {
+        let .Some(ss) = SuppressionStatus.from_bytes(data[raw.start..raw.end]) else {
+            fail SarifError.InvalidEnumValue { offset: raw.start }
+        }
+        return ss
+    }
+    let kb: StackKeyBuf = StackKeyBuf { buf: [0u8; 64], len: 0u64 }
+    if !decode_short_escaped(data, raw, mut kb)? {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    let .Some(ss) = SuppressionStatus.from_bytes(kb.buf[0u64..kb.len]) else {
+        fail SarifError.InvalidEnumValue { offset: raw.start }
+    }
+    ss
+}

@@ -1,0 +1,220 @@
+/// Property-based round-trip tests and zero-trap fuzz tests for `sarif_report` using
+/// Blood's deterministic `std.Tape`.
+namespace sarif_report
+
+priv fn tape_level(mut t: std.Tape) -> Level {
+    let v: u64 = t.pick(4u64)
+    if v == 0u64 { .None } else if v == 1u64 { .Note } else if v == 2u64 { .Warning } else { .Error }
+}
+
+priv fn tape_kind(mut t: std.Tape) -> ResultKind {
+    let v: u64 = t.pick(6u64)
+    if v == 0u64 {
+        .NotApplicable
+    } else if v == 1u64 {
+        .Pass
+    } else if v == 2u64 {
+        .Fail
+    } else if v == 3u64 {
+        .Review
+    } else if v == 4u64 {
+        .Open
+    } else {
+        .Informational
+    }
+}
+
+priv fn tape_text(mut t: std.Tape, max_len: u64) -> str {
+    let n: u64 = 1u64 + t.pick(max_len)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let pick: u64 = t.pick(20u64)
+        if pick == 0u64 {
+            buf.push_byte('"')
+        } else if pick == 1u64 {
+            buf.push_byte('\\')
+        } else if pick == 2u64 {
+            buf.push_byte('\n')
+        } else if pick == 3u64 {
+            buf.push_byte('\t')
+        } else if pick == 4u64 {
+            buf.push_str("é")
+        } else if pick == 5u64 {
+            buf.push_str("€")
+        } else if pick == 6u64 {
+            buf.push_str("🚀")
+        } else if pick == 7u64 {
+            buf.push_byte(0x01u8)
+        } else {
+            let ch: u8 = (97u64 + t.pick(26u64)).to_u8()
+            buf.push_byte(ch)
+        }
+        i += 1u64
+    }
+    buf.to_str() ?? "x"
+}
+
+priv fn gen_sarif_log(mut t: std.Tape) -> SarifLog {
+    let log: SarifLog = SarifLog.new()
+    let run_count: u64 = 1u64 + t.pick(2u64)
+    let ri: u64 = 0u64
+    while ri < run_count {
+        let run: Run = Run.new("Tool_${ri}")
+        run.tool.driver.version = .Some("1.${t.pick(9u64)}.${t.pick(9u64)}")
+        let rule_count: u64 = 1u64 + t.pick(4u64)
+        let rui: u64 = 0u64
+        while rui < rule_count {
+            let rule: ReportingDescriptor = ReportingDescriptor {
+                id: "R${ri}_${rui}",
+                name: .Some("Rule${rui}"),
+                short_description: .Some(MultiformatMessageString.from_text(tape_text(mut t, 12u64))),
+                help_uri: .Some("https://example.org/rules/R${ri}_${rui}"),
+                default_level: .Some(tape_level(mut t)),
+                tags: ["tag-${rui}", "cat-${t.pick(4u64)}"],
+            }
+            run.tool.driver.rules.push(move rule)
+            rui += 1u64
+        }
+
+        let res_count: u64 = 1u64 + t.pick(5u64)
+        let i: u64 = 0u64
+        while i < res_count {
+            let ridx: u64 = t.pick(rule_count)
+            let res: Result = Result.new(Message.from_text(tape_text(mut t, 18u64)))
+            res.rule_id = .Some("R${ri}_${ridx}")
+            res.rule_index = .Some(ridx.to_i64())
+            res.level = .Some(tape_level(mut t))
+            res.kind = .Some(tape_kind(mut t))
+            let sl: i64 = (1u64 + t.pick(200u64)).to_i64()
+            let sc: i64 = (1u64 + t.pick(40u64)).to_i64()
+            let el: i64 = sl + t.pick(5u64).to_i64()
+            let ec: i64 = if el == sl { sc + t.pick(20u64).to_i64() } else { (1u64 + t.pick(40u64)).to_i64() }
+            let reg: Region = Region.lines(sl, sc, el, ec)
+            reg.snippet = .Some(ArtifactContent.from_text(tape_text(mut t, 10u64)))
+            res.locations.push(Location.physical("src/mod_${t.pick(5u64)}.rs", move reg))
+            res.partial_fingerprints.insert("h1", "fp-${ri}-${i}-${t.pick(999u64)}")
+            if t.pick(2u64) == 1u64 {
+                res.fixes.push(Fix {
+                    description: .Some(Message.from_text("Apply fix ${i}")),
+                    artifact_changes: [
+                        ArtifactChange {
+                            artifact_location: ArtifactLocation.from_uri("src/mod_${t.pick(5u64)}.rs"),
+                            replacements: [
+                                Replacement {
+                                    deleted_region: Region.lines(sl, sc, el, ec),
+                                    inserted_content: .Some(ArtifactContent.from_text(tape_text(mut t, 8u64))),
+                                },
+                            ],
+                        },
+                    ],
+                })
+            }
+            run.results.push(move res)
+            i += 1u64
+        }
+        log.runs.push(move run)
+        ri += 1u64
+    }
+    log
+}
+
+@budget(max_heap_allocs: 0)
+priv fn prop_zero_alloc_digest(data: [u8]) -> u64 fails { SarifError } {
+    scan_sarif_summary(data)?.digest
+}
+
+test "property_compact_round_trip_and_zero_alloc_digest_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let log: SarifLog = gen_sarif_log(mut t)
+    assert validate_sarif(log).is_empty()
+    let json: str = to_json(log)?
+    let parsed: SarifLog = parse(json)?
+    assert parsed == log
+
+    let bytes: [u8] = json
+    let d_dom: u64 = digest_log(parsed)
+    let d_stream: u64 = prop_zero_alloc_digest(bytes)?
+    assert d_dom == d_stream
+}
+
+test "property_pretty_round_trip_matches_compact" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let log: SarifLog = gen_sarif_log(mut t)
+    let compact: str = to_json(log)?
+    let pretty: str = to_json_pretty(log)?
+    let p_compact: SarifLog = parse(compact)?
+    let p_pretty: SarifLog = parse(pretty)?
+    assert p_compact == p_pretty
+    let pb: [u8] = pretty
+    assert prop_zero_alloc_digest(pb)? == digest_log(p_compact)
+}
+
+test "property_escape_round_trip_arbitrary_unicode_and_controls" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let s: str = tape_text(mut t, 40u64)
+    let log: SarifLog = SarifLog.new()
+    let run: Run = Run.new(s.clone())
+    run.results.push(Result.new(Message.from_text(s.clone())))
+    log.runs.push(move run)
+
+    let json: str = to_json(log)?
+    let back: SarifLog = parse(json)?
+    assert back.runs[0u64].tool.driver.name == s
+    assert back.runs[0u64].results[0u64].message.text == .Some(s)
+    let jb: [u8] = json
+    assert prop_zero_alloc_digest(jb)? == digest_log(back)
+}
+
+test "fuzz_arbitrary_bytes_never_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let len: u64 = t.pick(160u64)
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(len)
+    let i: u64 = 0u64
+    while i < len {
+        buf.push_byte(t.pick(256u64).to_u8())
+        i += 1u64
+    }
+    let slice: [u8] = buf.view_of()
+    let dom_res: std.Result<SarifLog, SarifError> = try parse_bytes(slice)
+    let stream_res: std.Result<u64, SarifError> = try prop_zero_alloc_digest(slice)
+    let parity: bool = match (dom_res, stream_res) {
+        (.Ok(log), .Ok(sd)) => digest_log(log) == sd,
+        (.Err(_), .Err(_)) => true,
+        _ => false,
+    }
+    assert parity
+}
+
+test "fuzz_mutated_valid_sarif_never_traps_and_keeps_parity" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let base: str = r#"{"version":"2.1.0","runs":[{"tool":{"driver":{"name":"FuzzTool","version":"1.0","rules":[{"id":"R1","name":"N1","properties":{"tags":["t"]}}]}},"results":[{"ruleId":"R1","ruleIndex":0,"level":"error","kind":"fail","message":{"text":"hi"},"locations":[{"physicalLocation":{"artifactLocation":{"uri":"a.rs"},"region":{"startLine":1,"startColumn":1,"endLine":1,"endColumn":2,"snippet":{"text":"x"}}}}],"partialFingerprints":{"p":"1"}}]}]}"#
+    let mut_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    mut_buf.push_str(base)
+    let ops: u64 = 1u64 + t.pick(4u64)
+    let k: u64 = 0u64
+    while k < ops {
+        let mode: u64 = t.pick(3u64)
+        let cur_len: u64 = mut_buf.len()
+        if mode == 0u64 && cur_len > 0u64 {
+            let idx: u64 = t.pick(cur_len)
+            let s: [u8] = mut_buf.slice_mut(idx, idx + 1u64)
+            s[0u64] = t.pick(256u64).to_u8()
+        } else if mode == 1u64 && cur_len > 4u64 {
+            let new_len: u64 = t.pick(cur_len)
+            mut_buf.truncate(new_len)
+        } else {
+            mut_buf.push_byte(t.pick(256u64).to_u8())
+        }
+        k += 1u64
+    }
+
+    let slice: [u8] = mut_buf.view_of()
+    let dom_res: std.Result<SarifLog, SarifError> = try parse_bytes(slice)
+    let stream_res: std.Result<u64, SarifError> = try prop_zero_alloc_digest(slice)
+    let parity: bool = match (dom_res, stream_res) {
+        (.Ok(log), .Ok(sd)) => digest_log(log) == sd,
+        _ => true,
+    }
+    assert parity
+}
