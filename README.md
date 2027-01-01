@@ -1,8 +1,18 @@
 # `sarif_report` — Pure Blood OASIS SARIF v2.1.0 Codec, Zero-Alloc Scanner, Validator & Writer
 
-<!-- blood-libs:install:start -->
-> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/sarif-report@v0.1.0 --name sarif_report` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
-<!-- blood-libs:install:end -->
+<!-- blood-libs:header:start -->
+<p align="left"><a href="https://github.com/Blood-Libs/sarif-report/actions/workflows/ci.yml"><img src="https://github.com/Blood-Libs/sarif-report/actions/workflows/ci.yml/badge.svg" alt="CI"></a> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/blood-v0026.svg" alt="Blood v0.0.26"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/caps-empty.svg" alt="caps: []"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/unsafe-zero.svg" alt="0 unsafe"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/wasm-freestanding.svg" alt="wasm32 0 imports"> <img src="https://raw.githubusercontent.com/Blood-Libs/.github/main/assets/badges/license-mit.svg" alt="MIT"></p>
+
+> **Install (`Blood v0.0.26`):** `blood pkg add github:Blood-Libs/sarif-report@v0.1.0 --name sarif_report`
+> **Docs & Benchmarks:** [blood-libs.github.io/sarif-report/](https://blood-libs.github.io/sarif-report/) · **Catalog:** [Blood-Libs Catalog](https://github.com/Blood-Libs/.github/blob/main/CATALOG.md) · **All 340 benchmarks:** [Blood-Libs/benchmarks](https://github.com/Blood-Libs/benchmarks) · **Category:** Text, Unicode & Templates
+
+| Target | Blood `v0.0.26` | Rust `1.101` | Delta |
+|---|---:|---:|---|
+| Native x86_64 | 0.367 ms | 1.309 ms | **Blood 3.56× faster** |
+| WASM32 `Oz` gz | 36.4 KiB | 142.3 KiB | -74% |
+| Native ELF / RSS | 267.5 KiB / 2200 KiB | 962.8 KiB / 6016 KiB | -72% ELF |
+| LLVM Tests | 36/36 passed (1.15s) | N/A | `0 failed` |
+<!-- blood-libs:header:end -->
 
 Clean-room pure **Blood `v0.0.26`** implementation of the **OASIS SARIF v2.1.0**
 (Static Analysis Results Interchange Format) standard, featuring a direct streaming
